@@ -1,0 +1,19 @@
+{
+  "name": "outreach-assistant",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "db:migrate": "pnpm --filter @outreach/api db:migrate"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

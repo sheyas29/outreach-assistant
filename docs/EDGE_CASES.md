@@ -10,4 +10,5 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 | Goal completion or opt-out | Enter the appropriate terminal state and block pending sends and retries in its scope. | Planned |
 | Missing Discord ID or closed DMs | Use eligible Email fallback when configured. Apply backoff to retryable failures and surface unavailable channels. | Planned |
 | Restart mid-send | Recover the persisted outbound intent and reuse its idempotency key. Reconcile uncertain provider acceptance before any retry that could duplicate a send. | Planned |
-| Invalid AI-generated workflow | Reject invalid references, cycles, unreachable steps, and dead-end paths without a valid terminal outcome before saving or activating the graph. | Planned |
+| Invalid workflow graph | The shared validator rejects invalid references, cycles, unreachable steps, and dead-end paths without a valid terminal outcome. | Tested |
+| Invalid AI-generated workflow at save or activation | Require shared schema and graph validation before accepting generated workflows. | Planned |

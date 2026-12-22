@@ -1,0 +1,127 @@
+import { z } from "zod";
+
+export const ChannelSchema = z.enum(["discord", "email"]);
+export type Channel = z.infer<typeof ChannelSchema>;
+export const EnrollmentStatusSchema = z.enum([
+  "active", "waiting", "awaiting_reply", "completed", "opted_out", "failed",
+]);
+export type EnrollmentStatus = z.infer<typeof EnrollmentStatusSchema>;
+
+const text = z.string().trim().min(1);
+const seconds = z.number().int().positive();
+const nodeSchema = z.strictObject({
+  id: text,
+  type: z.enum(["send", "wait", "await_reply", "end"]),
+  channel: ChannelSchema.optional(),
+  fallbackChannel: ChannelSchema.optional(),
+  template: text.optional(),
+  waitSeconds: seconds.optional(),
+  timeoutSeconds: seconds.optional(),
+});
+
+export const WorkflowDefinitionSchema = z.strictObject({
+  startNodeId: text,
+  nodes: z.array(nodeSchema),
+  edges: z.array(z.strictObject({
+    id: text,
+    from: text,
+    to: text,
+    trigger: z.enum(["next", "reply", "timeout", "on_failure"]),
+  })),
+});
+
+export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
+type Edge = WorkflowDefinition["edges"][number];
+export type WorkflowError = { nodeId?: string; edgeId?: string; reason: string };
+
+const allowed: Record<z.infer<typeof nodeSchema>["type"], Edge["trigger"][]> = {
+  send: ["next", "on_failure"],
+  wait: ["next"],
+  await_reply: ["reply", "timeout"],
+  end: [],
+};
+
+export function validateWorkflowGraph(workflow: WorkflowDefinition): WorkflowError[] {
+  const { nodes, edges, startNodeId } = workflow;
+  const errors: WorkflowError[] = [];
+  const outgoing = new Map<string, Edge[]>();
+  for (const { id } of nodes) {
+    if (outgoing.has(id)) errors.push({ nodeId: id, reason: "Give each step a unique ID." });
+    else outgoing.set(id, []);
+  }
+  if (!outgoing.has(startNodeId)) {
+    errors.push({ nodeId: startNodeId, reason: "Choose an existing starting step." });
+  }
+
+  const edgeIds = new Set<string>();
+  for (const edge of edges) {
+    const paths = outgoing.get(edge.from);
+    if (edgeIds.has(edge.id)) {
+      errors.push({ edgeId: edge.id, reason: "Give each path a unique ID." });
+    }
+    edgeIds.add(edge.id);
+    if (!paths || !outgoing.has(edge.to)) {
+      errors.push({ edgeId: edge.id, reason: "Connect both ends of this path to existing steps." });
+      continue;
+    }
+    paths.push(edge);
+  }
+
+  for (const node of nodes) {
+    const triggers = new Set<Edge["trigger"]>();
+    for (const edge of outgoing.get(node.id) ?? []) {
+      if (!allowed[node.type].includes(edge.trigger)) {
+        errors.push({ edgeId: edge.id, reason: "This path is unavailable for this step." });
+      } else if (triggers.has(edge.trigger)) {
+        errors.push({ edgeId: edge.id, reason: "Choose one path for each outcome." });
+      }
+      triggers.add(edge.trigger);
+    }
+    const report = (reason: string) => errors.push({ nodeId: node.id, reason });
+    if (node.type === "send" || node.type === "wait") {
+      if (!triggers.has("next")) report("Choose the next step.");
+    }
+    if (node.type === "send") {
+      if (!node.channel || !node.template) report("Choose a channel and write a message.");
+      if (node.fallbackChannel && node.fallbackChannel === node.channel) {
+        report("Choose a different backup channel.");
+      }
+      if (!node.fallbackChannel && !triggers.has("on_failure")) {
+        report("Choose a backup channel or a path for delivery failure.");
+      }
+    }
+    if (node.type === "wait" && !node.waitSeconds) report("Set a wait duration.");
+    if (node.type === "await_reply") {
+      if (!node.timeoutSeconds) report("Set a reply deadline.");
+      if (!triggers.has("reply")) report("Choose what happens after a reply.");
+      if (!triggers.has("timeout")) report("Choose a timeout path if no reply arrives.");
+    }
+  }
+
+  // Absent, visiting and finished are the three DFS colors.
+  const colors = new Map<string, "visiting" | "finished">();
+  function visit(id: string) {
+    colors.set(id, "visiting");
+    for (const edge of outgoing.get(id) ?? []) {
+      if (colors.get(edge.to) === "visiting") {
+        errors.push({ edgeId: edge.id, reason: "This path creates a loop." });
+      } else if (!colors.has(edge.to)) {
+        visit(edge.to);
+      }
+    }
+    colors.set(id, "finished");
+  }
+
+  if (outgoing.has(startNodeId)) visit(startNodeId);
+  if (!nodes.some(node => node.type === "end" && colors.has(node.id))) {
+    errors.push({ nodeId: startNodeId, reason: "Connect the workflow to an end step." });
+  }
+  for (const { id } of nodes) {
+    if (!colors.has(id)) errors.push({ nodeId: id, reason: "This step cannot be reached from the start." });
+  }
+  // Check disconnected components for loops after recording reachability.
+  for (const { id } of nodes) {
+    if (!colors.has(id)) visit(id);
+  }
+  return errors;
+}
