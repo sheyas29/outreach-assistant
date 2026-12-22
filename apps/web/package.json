@@ -5,20 +5,25 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "vite build",
-    "dev": "vite"
+    "dev": "vite",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
     "@outreach/shared": "workspace:*",
+    "lucide-react": "^1.95.0",
     "react": "^19",
-    "react-dom": "^19"
+    "react-dom": "^19",
+    "react-router": "^7.18.8"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4",
     "@types/node": "^24",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "@tailwindcss/vite": "^4",
+    "@vitejs/plugin-react": "^5",
     "tailwindcss": "^4",
     "vite": "^7",
-    "@vitejs/plugin-react": "^5"
+    "vitest": "^4.1.12"
   }
 }

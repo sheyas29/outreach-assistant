@@ -22,5 +22,8 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 | Repeated enrollment or edited campaign | Skip duplicates and continue existing enrollments on their original graph. | Tested |
 | Invalid workflow graph | The shared validator rejects invalid references, cycles, unreachable steps, and dead-end paths without a valid terminal outcome. | Tested |
 | Invalid workflow at save or activation | Apply shared schema and graph validation at campaign creation, workflow edits, and enrollment regardless of the graph's source. | Tested |
+| Editing a branched workflow | Insert steps on one outcome, reconnect simple deletions and show loops or missing paths on the affected step before saving. | Tested |
+| Editing wait and reply durations | Preserve whole seconds when choosing a display unit and reject zero, negative or fractional seconds. | Tested |
+| Service errors in the workspace | Explain invalid fields, duplicate Discord IDs and unavailable AI. Preserve integration status when the database check returns 503. | Tested |
 
 Provider tests use injected clients, local HTTP and PostgreSQL. They do not verify live credentials or delivery.
