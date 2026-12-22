@@ -1,3 +1,4 @@
+import type { Pool } from "pg";
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 import type { Ingest, InboundMessage } from "../engine/inbound.ts";
@@ -51,8 +52,21 @@ export async function parseReply(source: Buffer, uid: number, self: string): Pro
   };
 }
 
+export function outreachFilter(pool: Pool) {
+  return async (event: InboundMessage) => {
+    const thread = [event.inReplyTo, ...(event.references ?? [])].filter(Boolean);
+    const result = await pool.query(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM streamers WHERE lower(trim(email)) = $1)
+        OR EXISTS (SELECT 1 FROM messages WHERE channel = 'email' AND direction = 'outbound'
+                   AND email_message_id = ANY($2::text[]))`,
+      [event.sender, thread]);
+    return result.rowCount === 1;
+  };
+}
+
 export class ImapEmailPoller {
   private readonly createClient: () => Inbox;
+  private readonly relevant: (event: InboundMessage) => Promise<boolean>;
   private readonly ingest: Ingest;
   private readonly user: string;
   private readonly intervalMs: number;
@@ -60,9 +74,11 @@ export class ImapEmailPoller {
   private current?: Promise<void>;
   private stopping = false;
 
-  constructor(auth: GmailAuth, ingest: Ingest, intervalMs = 15000, createClient: () => Inbox = () => createImap(auth)) {
+  constructor(auth: GmailAuth, ingest: Ingest, relevant: (event: InboundMessage) => Promise<boolean>,
+    intervalMs = 15000, createClient: () => Inbox = () => createImap(auth)) {
     this.user = auth.user;
     this.ingest = ingest;
+    this.relevant = relevant;
     this.intervalMs = intervalMs;
     this.createClient = createClient;
   }
@@ -79,7 +95,7 @@ export class ImapEmailPoller {
           const mail = await client.fetchOne(uid, { source: true }, { uid: true });
           if (!mail || !mail.source) continue;
           const event = await parseReply(mail.source, uid, this.user);
-          if (!event) continue;
+          if (!event || !(await this.relevant(event))) continue;
           await this.ingest(event);
           const marked = await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true });
           if (!marked) console.warn("Could not mark processed IMAP UID as seen", uid);

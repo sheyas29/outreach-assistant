@@ -11,7 +11,7 @@ import type { SendPayload, SendResult } from "../src/channels/types.ts";
 import type { InboundMessage } from "../src/engine/inbound.ts";
 import { DiscordChannelAdapter } from "../src/channels/discord.ts";
 import { EmailChannelAdapter } from "../src/channels/email.ts";
-import { ImapEmailPoller } from "../src/channels/emailPoller.ts";
+import { ImapEmailPoller, outreachFilter } from "../src/channels/emailPoller.ts";
 import { classifyInboundReply } from "../src/ai/gemini.ts";
 
 const file = new URL("../../../.env", import.meta.url);
@@ -423,6 +423,36 @@ it("reports runtime health separately from configured credentials", async () => 
   });
 });
 
+it("leaves unrelated mail unread and only ingests known senders or outbound threads", async () => {
+  await enroll();
+  send = async channel => channel === "discord" ? closed : { ...sent, emailMessageId: "<sent@example.org>" };
+  await tick();
+  const mark = vi.fn().mockResolvedValue(true);
+  const headers = [
+    "From: newsletter@example.org\r\nReferences: <other@example.org>",
+    "From: SKY@example.org",
+    "From: alias@example.org\r\nReferences: <sent@example.org>",
+    "From: alias@example.org\r\nIn-Reply-To: <sent@example.org>",
+  ];
+  let uids = [1];
+  const poller = new ImapEmailPoller({ user: "agency@example.org", pass: "test" },
+    processInboundMessage, outreachFilter(pool), 15000, () => ({
+      connect: async () => {}, mailboxOpen: async () => {}, search: async () => uids,
+      fetchOne: async uid => ({ source: Buffer.from(headers[uid - 1] + "\r\n\r\nHello") }),
+      messageFlagsAdd: mark, logout: async () => {}, close() {},
+    }));
+  const counts = async () => (await pool.query(
+    "SELECT (SELECT count(*) FROM messages) AS messages, (SELECT count(*) FROM activity_logs) AS logs")).rows;
+  const before = await counts();
+  await poller.poll();
+  expect(await counts()).toEqual(before);
+  expect(mark).not.toHaveBeenCalled();
+  uids = [2, 3, 4];
+  await poller.poll();
+  expect(mark.mock.calls.map(call => call[0])).toEqual(uids);
+  expect((await pool.query("SELECT 1 FROM messages WHERE direction = 'inbound'")).rowCount).toBe(3);
+});
+
 it("falls back on Discord 50007, identifies the campaign by References and processes a repeated IMAP reply once", async () => {
   const graph = structuredClone(workflow);
   graph.edges.find(edge => edge.trigger === "reply")!.to = "follow";
@@ -448,7 +478,7 @@ it("falls back on Discord 50007, identifies the campaign by References and proce
   }) });
   const mark = vi.fn().mockResolvedValue(true);
   const poller = new ImapEmailPoller(auth, event => processInboundMessage(event,
-    input => classifyInboundReply(input, { generate, model: "test" })), 15000, () => ({
+    input => classifyInboundReply(input, { generate, model: "test" })), outreachFilter(pool), 15000, () => ({
     connect: async () => {}, mailboxOpen: async () => {}, search: async () => [31],
     fetchOne: async () => ({ source }), messageFlagsAdd: mark, logout: async () => {}, close() {},
   }));

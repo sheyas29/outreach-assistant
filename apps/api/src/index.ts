@@ -2,11 +2,11 @@ import { app, gemini, runtime } from "./app.ts";
 import { classifyInboundReply } from "./ai/gemini.ts";
 import { createDiscordClient, DiscordChannelAdapter, discordListener } from "./channels/discord.ts";
 import { createSmtp, EmailChannelAdapter } from "./channels/email.ts";
-import { ImapEmailPoller } from "./channels/emailPoller.ts";
+import { ImapEmailPoller, outreachFilter } from "./channels/emailPoller.ts";
 import { ChannelRegistry } from "./channels/registry.ts";
 import { processInboundMessage, type Ingest } from "./engine/inbound.ts";
-import { closePool } from "./db/pool.ts";
-import { env } from "./env.ts";
+import { closePool, pool } from "./db/pool.ts";
+import { brevo, env, senderEmail } from "./env.ts";
 import { createScheduler } from "./engine/scheduler.ts";
 
 const registry = new ChannelRegistry();
@@ -19,8 +19,10 @@ if (discord) registry.register(new DiscordChannelAdapter(discord));
 
 const gmail = env.GMAIL_USER && env.GMAIL_APP_PASSWORD
   ? { user: env.GMAIL_USER, pass: env.GMAIL_APP_PASSWORD } : undefined;
-const poller = gmail ? new ImapEmailPoller(gmail, ingest, env.EMAIL_POLL_MS) : undefined;
-if (gmail) registry.register(new EmailChannelAdapter(gmail.user, createSmtp(gmail)));
+const poller = gmail ? new ImapEmailPoller(gmail, ingest, outreachFilter(pool), env.EMAIL_POLL_MS) : undefined;
+if (brevo && senderEmail) registry.register(new EmailChannelAdapter(senderEmail, brevo));
+else if (brevo) console.error("Set BREVO_SENDER_EMAIL or GMAIL_USER to enable Brevo.");
+else if (gmail) registry.register(new EmailChannelAdapter(gmail.user, createSmtp(gmail)));
 
 const scheduler = createScheduler({ registry });
 runtime.discord = listener;

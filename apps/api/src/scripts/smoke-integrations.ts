@@ -3,7 +3,7 @@ import { createGemini, generateWorkflowFromPrompt } from "../ai/gemini.ts";
 import { createDiscordClient } from "../channels/discord.ts";
 import { createSmtp } from "../channels/email.ts";
 import { createImap, withInbox } from "../channels/emailPoller.ts";
-import { env, integrations } from "../env.ts";
+import { brevo, env, integrations, senderEmail } from "../env.ts";
 
 const { values } = parseArgs({
   options: { live: { type: "boolean" }, "discord-user": { type: "string" } },
@@ -41,8 +41,18 @@ if (env.DISCORD_BOT_TOKEN && user) {
   console.log("Discord lookup skipped. Supply --discord-user <id>.");
 }
 
+if (brevo) {
+  const { apiKey } = brevo;
+  await check("Brevo account", async () => {
+    const response = await fetch("https://api.brevo.com/v3/account", {
+      headers: { "api-key": apiKey }, signal: AbortSignal.timeout(15000), redirect: "error",
+    });
+    if (!response.ok || !senderEmail) throw new Error("Check Brevo credentials and sender.");
+  });
+}
+
 if (env.GMAIL_USER && env.GMAIL_APP_PASSWORD) {
   const auth = { user: env.GMAIL_USER, pass: env.GMAIL_APP_PASSWORD };
-  await check("Gmail SMTP", () => createSmtp(auth).verify());
+  if (!brevo) await check("Gmail SMTP", () => createSmtp(auth).verify());
   await check("Gmail IMAP", () => withInbox(createImap(auth)));
 }

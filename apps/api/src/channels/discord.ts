@@ -62,26 +62,29 @@ export class DiscordChannelAdapter implements ChannelAdapter {
       const sent = await user.send(body);
       return { ok: true, providerMessageId: sent.id };
     } catch (error) {
-      const { status, code, name, cause } = error as {
-        status?: number; code?: number | string; name?: string; cause?: { code?: string };
+      const { status, code: outerCode, rawError, name, cause } = error as {
+        rawError?: { code?: number | string }; status?: number; code?: number | string; name?: string; cause?: { code?: string };
       };
+      const code = Number(outerCode) === 50007 ? outerCode : rawError?.code ?? outerCode;
+      const diagnostic = (message: string) =>
+        message + " (HTTP " + (status ?? "unknown") + ", code " + (code ?? "unknown") + ")";
       const httpStatus = status ?? Number(code);
       if (Number(code) === 50007) {
-        return { ok: false, code: "CLOSED_DM", retryable: false, message: "Discord DMs closed." };
+        return { ok: false, code: "CLOSED_DM", retryable: false, message: diagnostic("Discord DMs are closed or the user shares no mutual server with the bot.") };
       }
-      if (Number(code) === 10013 || (fetching && (status === 400 || status === 404 || Number(code) === 50035))) return invalid;
+      if (Number(code) === 10013 || (fetching && (status === 400 || status === 404 || Number(code) === 50035))) return { ...invalid, message: diagnostic(invalid.message) };
       if (httpStatus === 429 || name?.startsWith("RateLimitError")) {
-        return { ok: false, code: "RATE_LIMITED", retryable: true, message: "Discord rate limited." };
+        return { ok: false, code: "RATE_LIMITED", retryable: true, message: diagnostic("Discord rate limited.") };
       }
       if (httpStatus >= 500 && httpStatus < 600) {
-        return { ok: false, code: "PROVIDER_5XX", retryable: true, message: "Discord server error." };
+        return { ok: false, code: "PROVIDER_5XX", retryable: true, message: diagnostic("Discord server error.") };
       }
       if (status === 401 || status === 403 || code === "TokenInvalid" || code === "TokenMissing") {
-        return { ok: false, code: "CHANNEL_UNCONFIGURED", retryable: false, message: "Check Discord credentials." };
+        return { ok: false, code: "CHANNEL_UNCONFIGURED", retryable: false, message: diagnostic("Check Discord credentials.") };
       }
       if (status === 408 || name === "AbortError" || name === "TimeoutError" ||
           /^(E(CONN|HOST|NET|AI_|NOTFOUND|TIMEDOUT|PIPE)|UND_ERR_|ABORT_ERR)/.test(String(code ?? cause?.code))) {
-        return { ok: false, code: "NETWORK_ERROR", retryable: true, message: "Discord connection failed." };
+        return { ok: false, code: "NETWORK_ERROR", retryable: true, message: diagnostic("Discord connection failed.") };
       }
       throw new Error("Unknown Discord delivery outcome.");
     }

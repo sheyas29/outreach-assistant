@@ -8,7 +8,9 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 | Repeat sample seed | Preserve existing campaigns by name and create no enrollments. | Tested |
 | Reply arrives as a send becomes due | Recheck status, lease and `last_inbound_at` immediately before sending. Wait for an overlapping inbound writer and cancel superseded work. | Tested |
 | Rapid Discord DM burst | Ignore bots and guilds. Combine one author's messages with newlines after 6 seconds of quiet or 12 seconds total. Store one event keyed by the last DM ID. Flush on shutdown. | Tested |
-| Discord gateway or REST failure | Defer delivery while disconnected. Fall back immediately on 50007, reject 10013, and retry rate limits, server errors and transient network errors. | Tested |
+| Discord gateway or REST failure | Defer delivery while disconnected. Fall back immediately on 50007 even with HTTP 403 and record both codes, reject 10013, and retry rate limits, server errors and transient network errors. | Tested |
+| Cloud SMTP blocked | Use Brevo HTTPS when configured. Preserve the provider Message-ID and reply headers. Retry rate limits, network failures and server errors. | Tested |
+| Unrelated unread mail | Leave mail unread without message or activity records unless the sender matches a streamer or In-Reply-To or References matches outbound email. Existing sender checks still protect enrollment routing. | Tested |
 | Gmail SMTP rejection | Treat bad addresses as permanent and retry 4xx and timeouts. Preserve the thread on follow-up sends. | Tested |
 | Repeated IMAP delivery | Use a fresh connection per non-overlapping poll. Skip self mail, strip quotes, deduplicate by Message-ID or UID, and mark seen only after ingestion. Leave failures unread. | Tested |
 | Email references span campaigns | Match outbound IDs in both thread headers. Hold conflicts, verify the sender and keep late replies on the terminal enrollment. | Tested |

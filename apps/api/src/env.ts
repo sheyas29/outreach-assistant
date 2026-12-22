@@ -16,6 +16,9 @@ const schema = z.object({
   DISCORD_BOT_TOKEN: optional,
   DISCORD_DEBOUNCE_MS: interval.default(6000),
   DISCORD_MAX_WAIT_MS: interval.default(12000),
+  BREVO_API_KEY: optional,
+  BREVO_SENDER_EMAIL: z.string().trim().pipe(z.union([z.literal(""), z.email()])).optional(),
+  BREVO_SENDER_NAME: optional.transform(value => value || "TapTalent Outreach"),
   GMAIL_USER: z.string().trim().pipe(z.union([z.literal(""), z.email()])).optional(),
   GMAIL_APP_PASSWORD: optional,
   EMAIL_POLL_MS: interval.default(15000),
@@ -29,8 +32,12 @@ if (!result.success) {
     result.error.issues.map(issue => issue.path.join(".")).join(", "));
 }
 export const env = result.data;
+export const brevo = env.BREVO_API_KEY ? {
+  apiKey: env.BREVO_API_KEY, name: env.BREVO_SENDER_NAME, replyTo: env.GMAIL_USER,
+} : undefined;
+export const senderEmail = env.BREVO_SENDER_EMAIL || env.GMAIL_USER;
 export const integrations = {
   discord: Boolean(env.DISCORD_BOT_TOKEN),
-  email: Boolean(env.GMAIL_USER && env.GMAIL_APP_PASSWORD),
+  email: Boolean(brevo ? senderEmail : env.GMAIL_USER && env.GMAIL_APP_PASSWORD),
   gemini: Boolean(env.GEMINI_API_KEY),
 };

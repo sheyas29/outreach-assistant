@@ -10,6 +10,7 @@ const dm = (id: string, sender = "123") => ({ id, author: { id: sender, bot: fal
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("Discord", () => {
@@ -80,6 +81,18 @@ describe("Discord", () => {
   });
 
   it.each([
+    [{ status: 403, code: 50007 }],
+    [{ status: 403, rawError: { code: "50007" } }],
+  ])("preserves Discord diagnostics and prioritizes closed DMs for %j", async error => {
+    const send = vi.fn().mockRejectedValue(error);
+    const adapter = new DiscordChannelAdapter({ users: { fetch: async () => ({ send }) } });
+    expect(await adapter.send(payload)).toMatchObject({
+      ok: false, code: "CLOSED_DM", retryable: false, message: expect.stringMatching(/403.*50007/),
+    });
+  });
+
+  it.each([
+    [{ status: 403, code: 50001 }, "CHANNEL_UNCONFIGURED", false],
     [{ code: 50007 }, "CLOSED_DM", false],
     [{ code: 10013 }, "INVALID_RECIPIENT", false],
     [{ status: 429 }, "RATE_LIMITED", true],
@@ -89,6 +102,43 @@ describe("Discord", () => {
   ] as const)("maps %j to %s", async (error, code, retryable) => {
     const adapter = new DiscordChannelAdapter({ users: { fetch: vi.fn().mockRejectedValue(error) } });
     expect(await adapter.send(payload)).toMatchObject({ ok: false, code, retryable });
+  });
+});
+
+describe("Brevo", () => {
+  const mail = { ...payload, recipient: "sky@example.org" };
+  const config = { apiKey: "test", name: "Agency", replyTo: "me@example.org" };
+  const adapter = new EmailChannelAdapter("sender@example.org", config);
+
+  it("routes replies to Gmail and stores the provider's normalized Message-ID", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({ messageId: "sent@example.org" }, { status: 201 }));
+    vi.stubGlobal("fetch", request);
+    expect(adapter.isConfigured()).toBe(true);
+    expect(await adapter.send({ ...mail, inReplyTo: "parent", references: ["root", "<parent>"] }))
+      .toEqual({ ok: true, providerMessageId: "sent@example.org", emailMessageId: "<sent@example.org>" });
+    expect(request).toHaveBeenCalledExactlyOnceWith("https://api.brevo.com/v3/smtp/email", expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "api-key": config.apiKey }),
+    }));
+    expect(JSON.parse(request.mock.calls[0]![1].body)).toEqual({
+      sender: { email: "sender@example.org", name: config.name }, to: [{ email: mail.recipient }],
+      replyTo: { email: config.replyTo }, subject: "Re: Collaboration", textContent: mail.body,
+      headers: { "In-Reply-To": "<parent>", References: "<root> <parent>" },
+    });
+  });
+
+  it("does not invent a thread ID for an ambiguous acceptance", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({}, { status: 201 })));
+    await expect(adapter.send(mail)).rejects.toThrow("Message-ID");
+  });
+
+  it.each([
+    [400, "INVALID_RECIPIENT", false], [422, "INVALID_RECIPIENT", false],
+    [401, "CHANNEL_UNCONFIGURED", false], [403, "CHANNEL_UNCONFIGURED", false],
+    [429, "RATE_LIMITED", true], [503, "PROVIDER_5XX", true], [0, "NETWORK_ERROR", true],
+  ] as const)("maps HTTP %i or a network failure", async (status, code, retryable) => {
+    vi.stubGlobal("fetch", status ? vi.fn().mockResolvedValue(new Response(null, { status }))
+      : vi.fn().mockRejectedValue(new TypeError("offline")));
+    expect(await adapter.send(mail)).toMatchObject({ ok: false, code, retryable });
   });
 });
 
@@ -145,7 +195,7 @@ describe("Gmail", () => {
       fetchOne: vi.fn(async (uid: number) => ({ source: uid === 1 ? Buffer.from("From: ME@example.org\r\n\r\nSelf") : source })),
       messageFlagsAdd: vi.fn().mockResolvedValue(true), logout: vi.fn().mockResolvedValue(undefined), close: vi.fn(),
     }));
-    const poller = new ImapEmailPoller(auth, ingest, 15000, client);
+    const poller = new ImapEmailPoller(auth, ingest, async () => true, 15000, client);
     poller.start();
     expect(poller.active).toBe(true);
     await Promise.all([poller.poll(), poller.poll()]);
