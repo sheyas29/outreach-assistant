@@ -106,6 +106,14 @@ describe("reply classification", () => {
     expect(await classifyInboundReply(reply, { model, generate })).toEqual({ classification, confidence: 0.75, reason: "Yes" });
   });
 
+  it("preserves the HTTP failure without exposing Gemini payloads", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const generate = vi.fn().mockRejectedValue(Object.assign(new Error("secret"), { status: 429 }));
+    const result = await classifyInboundReply(reply, { model, generate });
+    expect(result.reason).toContain("HTTP 429");
+    expect(JSON.stringify([result, warn.mock.calls])).not.toContain("secret");
+  });
+
   it("logs the fallback on missing, malformed and failed responses", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const generate = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(output({}));

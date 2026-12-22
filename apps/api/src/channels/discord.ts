@@ -1,4 +1,4 @@
-import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
+import { Client, Events, GatewayIntentBits, Partials, type Message } from "discord.js";
 import type { Ingest } from "../engine/inbound.ts";
 import { discordDebounce } from "./discordDebounce.ts";
 import type { ChannelAdapter, SendPayload, SendResult } from "./types.ts";
@@ -13,16 +13,35 @@ export function createDiscordClient() {
 
 export function discordListener(client: Client, token: string, ingest: Ingest, quietMs?: number, maxWaitMs?: number) {
   const buffer = discordDebounce(ingest, quietMs, maxWaitMs);
+  function receive(message: Message) {
+    if (message.guildId != null || message.guild != null || message.author?.bot) return;
+    const sender = message.author?.id ?? ("recipientId" in message.channel ? message.channel.recipientId : null);
+    if (!sender) {
+      console.warn("Discord DM missing sender", message.id);
+      return;
+    }
+    // Start the quiet window on arrival, even if REST hydration outlasts it.
+    const content = message.partial || !message.content?.trim()
+      ? message.fetch().then(full => {
+          if (full.author.bot || full.author.id !== sender || full.guildId != null) return;
+          return full.content;
+        }).catch(() => {
+          console.warn("Discord DM fetch failed", message.id);
+          return undefined;
+        })
+      : message.content;
+    buffer.receive({ id: message.id, guild: null, author: { id: sender, bot: false }, content });
+  }
   const report = () => console.error("Discord gateway error.");
   return {
     get connected() { return client.isReady(); },
     async start() {
       client.on(Events.Error, report);
-      client.on(Events.MessageCreate, buffer.receive);
+      client.on(Events.MessageCreate, receive);
       await client.login(token);
     },
     async stop() {
-      client.off(Events.MessageCreate, buffer.receive);
+      client.off(Events.MessageCreate, receive);
       try {
         await buffer.drain();
       } finally {

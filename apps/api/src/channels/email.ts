@@ -41,14 +41,23 @@ async function sendBrevo(config: Brevo, from: string, to: string, subject: strin
     return { ok: false, code: "NETWORK_ERROR", retryable: true, message: "Brevo connection failed." };
   }
   const { status } = response;
-  const message = `Brevo returned HTTP ${status}.`;
+  let message = `Brevo returned HTTP ${status}.`;
+  if (!response.ok) {
+    const error = z.object({ code: z.string().optional(), message: z.string().optional() })
+      .safeParse(await response.json().catch(() => null));
+    if (error.success) {
+      const detail = [error.data.code, error.data.message].filter(Boolean).join(": ")
+        .replaceAll(config.apiKey, "[redacted]").replace(/\s+/g, " ").trim().slice(0, 240);
+      if (detail) message += " " + detail;
+    }
+  }
   if (status === 401 || status === 403) {
     return { ok: false, code: "CHANNEL_UNCONFIGURED", retryable: false, message: "Check Brevo credentials. " + message };
   }
   if (status === 429) return { ok: false, code: "RATE_LIMITED", retryable: true, message };
   if (status === 408) return { ok: false, code: "NETWORK_ERROR", retryable: true, message };
   if (status >= 500) return { ok: false, code: "PROVIDER_5XX", retryable: true, message };
-  if (status >= 400) return { ok: false, code: "INVALID_RECIPIENT", retryable: false, message };
+  if (!response.ok) return { ok: false, code: "INVALID_RECIPIENT", retryable: false, message };
 
   // A successful response may already have delivered mail. Never invent an ID or retry blindly.
   const result = z.object({ messageId: z.string() }).safeParse(await response.json().catch(() => null));

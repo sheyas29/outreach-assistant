@@ -126,6 +126,16 @@ describe("Brevo", () => {
     });
   });
 
+  it("includes Brevo diagnostics without echoing credentials", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+      code: "unauthorized", message: "Unauthorized IP\nfor key " + config.apiKey,
+    }, { status: 401 })));
+    expect(await adapter.send(mail)).toMatchObject({
+      code: "CHANNEL_UNCONFIGURED",
+      message: "Check Brevo credentials. Brevo returned HTTP 401. unauthorized: Unauthorized IP for key [redacted]",
+    });
+  });
+
   it("does not invent a thread ID for an ambiguous acceptance", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({}, { status: 201 })));
     await expect(adapter.send(mail)).rejects.toThrow("Message-ID");

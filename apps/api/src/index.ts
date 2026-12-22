@@ -30,6 +30,7 @@ runtime.email = poller;
 runtime.scheduler = scheduler;
 const server = app.listen(env.PORT, "0.0.0.0", () => {
   console.log("API listening on port", env.PORT);
+  if (listener) console.log("Discord DM quiet window (ms)", env.DISCORD_DEBOUNCE_MS, "max wait (ms)", env.DISCORD_MAX_WAIT_MS);
   void listener?.start().catch(() => console.error("Discord login failed. Check bot token and gateway intents."));
   poller?.start();
   scheduler.start();

@@ -9,7 +9,7 @@ import type { Channel, WorkflowDefinition } from "@outreach/shared";
 import { ChannelRegistry } from "../src/channels/registry.ts";
 import type { SendPayload, SendResult } from "../src/channels/types.ts";
 import type { InboundMessage } from "../src/engine/inbound.ts";
-import { DiscordChannelAdapter } from "../src/channels/discord.ts";
+import { DiscordChannelAdapter, createDiscordClient, discordListener } from "../src/channels/discord.ts";
 import { EmailChannelAdapter } from "../src/channels/email.ts";
 import { ImapEmailPoller, outreachFilter } from "../src/channels/emailPoller.ts";
 import { classifyInboundReply } from "../src/ai/gemini.ts";
@@ -505,6 +505,44 @@ it("falls back on Discord 50007, identifies the campaign by References and proce
   expect(sendMail).toHaveBeenLastCalledWith(expect.objectContaining({
     inReplyTo: "<answer@example.org>", references: ["<first@example.com>", "<answer@example.org>"],
   }));
+});
+
+it.each([false, true])("merges booking DMs 3.9s apart before classification (partial=%s)", async partial => {
+  const id = await enroll();
+  const client = createDiscordClient();
+  vi.spyOn(client, "login").mockResolvedValue("token");
+  const generate = vi.fn().mockResolvedValue({
+    text: JSON.stringify({ classification: "goal_met", confidence: 1, reason: "Booked" }),
+  });
+  const classify = vi.fn((input: Parameters<typeof classifyInboundReply>[0]) =>
+    classifyInboundReply(input, { model: "test", generate }));
+  const ingest = vi.fn((event: InboundMessage) => processInboundMessage(event, classify));
+  const listener = discordListener(client, "token", ingest);
+  await listener.start();
+  const first = { id: "one", guild: null, author: { id: "123", bot: false }, content: "hey just saw this" };
+  const second = { ...first, id: "two", content: "just booked the 15 min intro call for tomorrow!" };
+  const body = first.content + "\n" + second.content;
+  const fetch = () => new Promise<typeof second>(resolve => setTimeout(() => resolve(second), 6200));
+  vi.useFakeTimers();
+  try {
+    client.emit("messageCreate", first as never);
+    await vi.advanceTimersByTimeAsync(3900);
+    client.emit("messageCreate", (partial ? { ...second, partial, content: null, fetch } : second) as never);
+    await vi.advanceTimersByTimeAsync(5999);
+    expect(ingest).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    if (partial) {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ingest).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(100);
+    }
+  } finally {
+    vi.useRealTimers();
+    await listener.stop();
+  }
+  expect(ingest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ body, providerEventId: "two" }));
+  expect(classify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ inboundBody: body }));
+  expect((await detail(id)).messages).toMatchObject([{ body }]);
 });
 
 it("deduplicates a debounced Discord opt-out before classification and cancels claimed work", async () => {

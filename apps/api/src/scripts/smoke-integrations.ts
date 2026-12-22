@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { createGemini, generateWorkflowFromPrompt } from "../ai/gemini.ts";
+import { classifyInboundReply, createGemini, generateWorkflowFromPrompt } from "../ai/gemini.ts";
 import { createDiscordClient } from "../channels/discord.ts";
 import { createSmtp } from "../channels/email.ts";
 import { createImap, withInbox } from "../channels/emailPoller.ts";
@@ -29,6 +29,20 @@ if (ai) {
   await check(`Gemini (${ai.model})`, () => generateWorkflowFromPrompt({
     prompt: "Invite a streamer to a call by Discord with email fallback. End on reply or after one day.",
   }, ai));
+  for (const [expected, inboundBody] of [
+    ["goal_met", "hey just saw this\njust booked the 15 min intro call for tomorrow!"],
+    ["opt_out", "Not interested right now, please unsubscribe me."],
+  ] as const) {
+    await check(`Gemini classifyInboundReply (${expected})`, async () => {
+      const result = await classifyInboundReply({
+        campaignGoal: "Book a 15 minute intro call",
+        recentMessages: [{ direction: "outbound", body: "Can you book a 15 minute intro call?" }],
+        inboundBody,
+      }, ai);
+      console.log("Received", result.classification, "confidence", result.confidence);
+      if (result.classification !== expected || result.confidence < 0.75) throw new Error("Unexpected classification");
+    });
+  }
 }
 
 const user = values["discord-user"];

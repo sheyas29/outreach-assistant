@@ -4,12 +4,12 @@ export interface DirectMessage {
   id: string;
   author: { id: string; bot: boolean };
   guild: unknown;
-  content: string;
+  content: string | Promise<string | undefined>;
 }
 
 interface Burst {
   first: number;
-  messages: Map<string, string>;
+  messages: Map<string, DirectMessage["content"]>;
   timer?: NodeJS.Timeout;
 }
 
@@ -23,10 +23,12 @@ export function discordDebounce(ingest: Ingest, quietMs = 6000, maxWaitMs = 1200
     bursts.delete(sender);
     clearTimeout(burst.timer);
     const id = [...burst.messages.keys()].at(-1)!;
-    const body = [...burst.messages.values()].join("\n");
     // Preserve per-author order even when the previous classification is still running.
     const work = (pending.get(sender) ?? Promise.resolve())
       .then(async () => {
+        const lines = (await Promise.all(burst.messages.values())).filter(line => line?.trim());
+        if (!lines.length) return;
+        const body = lines.join("\n");
         await ingest({ channel: "discord", sender, body, providerEventId: id, providerMessageId: id });
       })
       .catch(() => console.error("Discord inbound ingestion failed for event", id))

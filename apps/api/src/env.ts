@@ -5,7 +5,9 @@ import { z } from "zod";
 const file = new URL("../../../.env", import.meta.url);
 if (existsSync(file)) loadEnvFile(file);
 
-const optional = z.string().trim().optional();
+const trimmed = z.string().trim();
+const optional = trimmed.optional();
+const optionalEmail = trimmed.pipe(z.union([z.literal(""), z.email()])).optional();
 const interval = z.coerce.number().int().positive().max(2_147_483_647);
 const schema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
@@ -17,9 +19,9 @@ const schema = z.object({
   DISCORD_DEBOUNCE_MS: interval.default(6000),
   DISCORD_MAX_WAIT_MS: interval.default(12000),
   BREVO_API_KEY: optional,
-  BREVO_SENDER_EMAIL: z.string().trim().pipe(z.union([z.literal(""), z.email()])).optional(),
+  BREVO_SENDER_EMAIL: optionalEmail,
   BREVO_SENDER_NAME: optional.transform(value => value || "TapTalent Outreach"),
-  GMAIL_USER: z.string().trim().pipe(z.union([z.literal(""), z.email()])).optional(),
+  GMAIL_USER: optionalEmail,
   GMAIL_APP_PASSWORD: optional,
   EMAIL_POLL_MS: interval.default(15000),
   GEMINI_API_KEY: optional,
