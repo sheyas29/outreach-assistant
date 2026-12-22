@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.check.json",
+    "test": "vitest run",
     "build": "tsc && node -e \"require('node:fs').cpSync('src/db/migrations','dist/db/migrations',{recursive:true})\"",
-    "dev": "node --watch src/index.ts",
+    "dev": "node --conditions=development --watch src/index.ts",
     "start": "node dist/index.js",
     "db:migrate": "node src/db/migrate.ts"
   },
@@ -20,6 +21,7 @@
     "@types/node": "^24",
     "@types/cors": "^2",
     "@types/express": "^5",
-    "@types/pg": "^8"
+    "@types/pg": "^8",
+    "vitest": "^4"
   }
 }

@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { closePool, pool } from "./pool.ts";
 
-async function migrate() {
+export async function migrate() {
   const directory = new URL("./migrations/", import.meta.url);
   const files = (await readdir(directory)).filter(file => file.endsWith(".sql")).sort();
   if (!files.length) throw new Error("No SQL migrations found");
@@ -31,8 +31,10 @@ async function migrate() {
   }
 }
 
-try {
-  await migrate();
-} finally {
-  await closePool();
+if (import.meta.main) {
+  try {
+    await migrate();
+  } finally {
+    await closePool();
+  }
 }

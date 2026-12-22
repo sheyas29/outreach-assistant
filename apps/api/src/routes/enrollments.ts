@@ -1,0 +1,85 @@
+import { Router } from "express";
+import { z } from "zod";
+import { EnrollmentStatusSchema, WorkflowDefinitionSchema } from "@outreach/shared";
+import { pool } from "../db/pool.ts";
+import { transaction } from "../db/transaction.ts";
+import { stop } from "../engine/state.ts";
+import { checkGraph, respond } from "./resources.ts";
+
+export const enrollments = Router();
+const targets = z.union([
+  z.strictObject({ streamerId: z.uuid() }).transform(data => [data.streamerId]),
+  z.strictObject({ streamerIds: z.array(z.uuid()).min(1) }).transform(data => data.streamerIds),
+]);
+
+enrollments.post("/campaigns/:id/enrollments", async (request, response) => {
+  const id = z.uuid().parse(request.params.id);
+  const ids = targets.parse(request.body);
+  const rows = await transaction(async client => {
+    const campaign = await client.query("SELECT workflow_json FROM campaigns WHERE id = $1 FOR SHARE", [id]);
+    if (!campaign.rowCount) return;
+    const graph = WorkflowDefinitionSchema.parse(campaign.rows[0].workflow_json);
+    checkGraph(graph);
+    const result = await client.query(
+      `INSERT INTO enrollments (campaign_id, streamer_id, current_node_id, status, next_action_at, context_json)
+       SELECT $1, target, $3, 'active', now(),
+              jsonb_build_object('scheduledAt', now(), 'workflow', $4::jsonb)
+       FROM unnest($2::uuid[]) AS target ORDER BY target
+       ON CONFLICT (campaign_id, streamer_id) DO NOTHING RETURNING *`,
+      [id, ids, graph.startNodeId, graph]);
+    return result.rows;
+  });
+  if (!rows) return response.status(404).json({ error: "Campaign not found" });
+  response.status(rows.length ? 201 : 200).json({ enrollments: rows, skipped: ids.length - rows.length });
+});
+
+enrollments.get("/enrollments", async (request, response) => {
+  const filters = z.strictObject({
+    campaignId: z.uuid().optional(),
+    status: EnrollmentStatusSchema.optional(),
+  }).parse(request.query);
+  const result = await pool.query(
+    `SELECT * FROM enrollments WHERE ($1::uuid IS NULL OR campaign_id = $1)
+       AND ($2::text IS NULL OR status = $2) ORDER BY created_at DESC, id`,
+    [filters.campaignId, filters.status]);
+  response.json(result.rows);
+});
+
+enrollments.get("/enrollments/:id", async (request, response) => {
+  const id = z.uuid().parse(request.params.id);
+  const result = await pool.query(
+    `SELECT to_jsonb(e) AS enrollment, to_jsonb(s) AS streamer,
+            jsonb_build_object('id', c.id, 'name', c.name, 'goal', c.goal) AS campaign,
+            COALESCE((SELECT jsonb_agg(m ORDER BY m.created_at, m.id)
+                      FROM messages m WHERE m.enrollment_id = e.id), '[]') AS messages,
+            COALESCE((SELECT jsonb_agg(a ORDER BY a.created_at, a.id)
+                      FROM activity_logs a WHERE a.enrollment_id = e.id), '[]') AS activity_logs
+     FROM enrollments e JOIN streamers s ON s.id = e.streamer_id
+     JOIN campaigns c ON c.id = e.campaign_id WHERE e.id = $1`, [id]);
+  respond(response, result.rows[0]);
+});
+
+enrollments.post("/enrollments/:id/stop", async (request, response) => {
+  const id = z.uuid().parse(request.params.id);
+  const data = z.strictObject({
+    reason: z.enum(["completed", "opted_out"]),
+    note: z.string().trim().optional(),
+  }).parse(request.body);
+  const row = await transaction(async client => {
+    const updated = await stop(client, id, data.reason, data.note);
+    if (updated) return updated;
+    return (await client.query("SELECT * FROM enrollments WHERE id = $1", [id])).rows[0];
+  });
+  respond(response, row);
+});
+
+enrollments.get("/activity", async (request, response) => {
+  const { limit } = z.strictObject({ limit: z.coerce.number().int().min(1).max(500).default(50) })
+    .parse(request.query);
+  const result = await pool.query(
+    `SELECT a.*, s.id AS streamer_id, s.name AS streamer_name, c.id AS campaign_id, c.name AS campaign_name
+     FROM activity_logs a LEFT JOIN enrollments e ON e.id = a.enrollment_id
+     LEFT JOIN streamers s ON s.id = e.streamer_id LEFT JOIN campaigns c ON c.id = e.campaign_id
+     ORDER BY a.created_at DESC, a.id DESC LIMIT $1`, [limit]);
+  response.json(result.rows);
+});

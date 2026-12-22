@@ -29,3 +29,15 @@
 - **Context** — Email replies may omit thread headers, and a sender may have multiple enrollments.
 - **Decision** — Match inbound `In-Reply-To` to the stored outbound `Message-ID` and verify sender identity. If no thread matches, use the sender and a single eligible active enrollment. Hold ambiguous replies for review.
 - **Tradeoff** — The fallback recovers replies with missing headers, while ambiguity can require an operator to resolve the reply.
+
+## ADR 006 — Pin the workflow at enrollment
+
+- **Context** — A campaign edit could remove a scheduled step or reuse its ID for a different delivery.
+- **Decision** — Validate the graph again on enrollment and store it in `context_json.workflow`. Existing enrollments follow that graph. New enrollments use the latest campaign graph.
+- **Tradeoff** — Each enrollment stores a copy of the graph. Workflow edits cannot silently redirect in-flight enrollments.
+
+## ADR 007 — Short dispatch leases and uncertain delivery
+
+- **Context** — An external send can outlive a polling interval or fail after the provider accepts it.
+- **Decision** — Commit the pending intent and a one-minute lease before dispatch. Recheck eligibility in an autocommit read. Finalize delivery under the enrollment lock, advancing only the current lease. Reuse a failed key for explicit transient retries. Hold expired pending intents for review.
+- **Tradeoff** — Database locks stay short. A stop after the final check can prevent further steps but cannot recall an in-flight request. A crash before dispatch can require review even if the provider received nothing.

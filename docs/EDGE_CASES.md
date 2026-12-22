@@ -4,11 +4,15 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 
 | Case | Expected behavior | Status |
 | --- | --- | --- |
-| Reply arrives as a send becomes due | Serialize inbound state changes and dispatch eligibility. Re-check status and `last_inbound_at` immediately before sending and cancel work superseded by a recorded reply. | Planned |
+| Reply arrives as a send becomes due | Recheck status, lease and `last_inbound_at` immediately before sending. Wait for an overlapping inbound writer and cancel superseded work. | Tested |
 | Rapid Discord DM burst | Persist each message and process the burst after 5–8 seconds of quiet, restarting the debounce window on each new DM. | Planned |
-| Cross-campaign or cross-channel reply collision | Prefer explicit thread and channel identifiers. Advance only a uniquely matched enrollment and surface ambiguous replies for review. | Planned |
-| Goal completion or opt-out | Enter the appropriate terminal state and block pending sends and retries in its scope. | Planned |
-| Missing Discord ID or closed DMs | Use eligible Email fallback when configured. Apply backoff to retryable failures and surface unavailable channels. | Planned |
-| Restart mid-send | Recover the persisted outbound intent and reuse its idempotency key. Reconcile uncertain provider acceptance before any retry that could duplicate a send. | Planned |
+| Cross-campaign or cross-channel reply collision | Verify the sender, use an exact email thread or a single eligible enrollment, and log ambiguous matches for review. Deduplicate provider events per channel. | Tested |
+| Goal completion or opt-out | Stop pending work. Preserve terminal status on late events and mid-flight delivery results. | Tested |
+| Missing Discord ID or closed DMs | Record both attempts when falling back to Email. Follow the failure branch or fail explicitly if delivery is unavailable. | Tested |
+| Transient delivery failure | Retry with the same key after three increasing delays, then escalate. Retry a failed backup on its own channel. | Tested |
+| Restart mid-send | Advance a sent intent without dispatch. Hold an unresolved pending intent for review without resending. | Tested |
+| Competing workers | Skip locked rows and claim each eligible delivery once. | Tested |
+| Early reply or timeout | Follow the reply path during a delay or reply wait. Follow the timeout path when no reply arrives. | Tested |
+| Repeated enrollment or edited campaign | Skip duplicates and continue existing enrollments on their original graph. | Tested |
 | Invalid workflow graph | The shared validator rejects invalid references, cycles, unreachable steps, and dead-end paths without a valid terminal outcome. | Tested |
-| Invalid AI-generated workflow at save or activation | Require shared schema and graph validation before accepting generated workflows. | Planned |
+| Invalid workflow at save or activation | Apply shared schema and graph validation at campaign creation, workflow edits, and enrollment regardless of the graph's source. | Tested |

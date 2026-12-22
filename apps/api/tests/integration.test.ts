@@ -1,0 +1,403 @@
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Pool } from "pg";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import type { Channel, WorkflowDefinition } from "@outreach/shared";
+import { ChannelRegistry } from "../src/channels/registry.ts";
+import type { SendPayload, SendResult } from "../src/channels/types.ts";
+import type { InboundMessage } from "../src/engine/inbound.ts";
+
+const file = new URL("../../../.env", import.meta.url);
+if (existsSync(file)) process.loadEnvFile(file);
+const connectionString = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+if (!connectionString) throw new Error("Set TEST_DATABASE_URL or DATABASE_URL to run PostgreSQL tests.");
+const admin = new Pool({ connectionString });
+const schema = "test_" + randomUUID().replaceAll("-", "");
+const scoped = new URL(connectionString);
+scoped.searchParams.set("options", "-c search_path=" + schema);
+process.env.DATABASE_URL = scoped.href;
+
+// Import the production singleton only after selecting the private schema.
+const { pool } = await import("../src/db/pool.ts");
+const { migrate } = await import("../src/db/migrate.ts");
+const { app } = await import("../src/app.ts");
+const { tickOnce, createScheduler } = await import("../src/engine/scheduler.ts");
+const { claimDue, dispatch } = await import("../src/engine/executor.ts");
+const { processInboundMessage } = await import("../src/engine/inbound.ts");
+let server: Server;
+let origin: string;
+
+beforeAll(async () => {
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const result = await pool.query("SELECT current_schema() AS name");
+  expect(result.rows[0].name).toBe(schema);
+  await migrate();
+  server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/api";
+});
+
+afterAll(async () => {
+  if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+  await pool.end();
+  await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  await admin.end();
+});
+
+async function api(path: string, method = "GET", body?: unknown, status = 200) {
+  const response = await fetch(origin + path, {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  expect(response.status, JSON.stringify(data)).toBe(status);
+  return data;
+}
+
+const workflow: WorkflowDefinition = {
+  startNodeId: "dm",
+  nodes: [
+    { id: "dm", type: "send", channel: "discord", fallbackChannel: "email",
+      template: "Hi {{name}} {{goal}} {{custom}} {{absent}}{{constructor}}" },
+    { id: "delay", type: "wait", waitSeconds: 30 },
+    { id: "listen", type: "await_reply", timeoutSeconds: 120 },
+    { id: "follow", type: "send", channel: "email", template: "Follow up" },
+    { id: "done", type: "end" },
+  ],
+  edges: [
+    { id: "a", from: "dm", to: "delay", trigger: "next" },
+    { id: "b", from: "delay", to: "listen", trigger: "next" },
+    { id: "c", from: "listen", to: "done", trigger: "reply" },
+    { id: "d", from: "listen", to: "follow", trigger: "timeout" },
+    { id: "e", from: "follow", to: "done", trigger: "next" },
+    { id: "f", from: "follow", to: "done", trigger: "on_failure" },
+  ],
+};
+const person = { name: "Sky", discord_id: "123", email: " Sky@Example.org " };
+const campaign = { name: "Launch", goal: "Book a call", workflow_json: workflow };
+
+async function enroll(streamerId?: string, graph = workflow) {
+  const id = streamerId ?? (await api("/streamers", "POST", person, 201)).id;
+  const created = await api("/campaigns", "POST", { ...campaign, workflow_json: graph }, 201);
+  const result = await api(`/campaigns/${created.id}/enrollments`, "POST", { streamerId: id }, 201);
+  return result.enrollments[0].id as string;
+}
+
+const detail = (id: string) => api("/enrollments/" + id);
+const due = (id: string) => pool.query("UPDATE enrollments SET next_action_at = now() WHERE id = $1", [id]);
+const inbound = (changes: Partial<InboundMessage> = {}) => processInboundMessage({
+  providerEventId: randomUUID(), sender: "123", channel: "discord", body: "Hello", classification: "reply",
+  ...changes,
+});
+
+const sent: SendResult = { ok: true, providerMessageId: "accepted", emailMessageId: "<mail>" };
+const closed: SendResult = { ok: false, code: "CLOSED_DM", retryable: false, message: "DMs closed" };
+const limited: SendResult = { ok: false, code: "RATE_LIMITED", retryable: true, message: "Slow down" };
+const calls: (SendPayload & { channel: Channel })[] = [];
+let send: (channel: Channel) => Promise<SendResult>;
+const registry = new ChannelRegistry();
+for (const channel of ["discord", "email"] as const) {
+  registry.register({
+    channel, isConfigured: () => true,
+    async send(payload) {
+      calls.push({ ...payload, channel });
+      return send(channel);
+    },
+  });
+}
+const tick = () => tickOnce({ registry, baseDelayMs: 1000 });
+
+beforeEach(async () => {
+  await pool.query(`TRUNCATE ${schema}.streamers, ${schema}.campaigns CASCADE`);
+  calls.length = 0;
+  send = async channel => channel === "email" ? sent : { ok: true, providerMessageId: "dm" };
+});
+
+it("validates streamer, campaign and enrollment requests, handles duplicates and records manual stops", async () => {
+  await api("/streamers", "POST", { name: "  " }, 400);
+  const sky = await api("/streamers", "POST", person, 201);
+  expect(sky.email).toBe("sky@example.org");
+  await api("/streamers", "POST", person, 409);
+  const other = await api("/streamers", "POST", { name: "Bee" }, 201);
+  await api("/streamers/" + other.id, "PATCH", { discord_id: "123" }, 409);
+  await api("/streamers/" + other.id, "PATCH", { email: " B@example.org " });
+  expect((await api("/streamers/" + other.id)).email).toBe("b@example.org");
+  expect(await api("/streamers")).toHaveLength(2);
+  const invalid = { ...workflow, startNodeId: "lost" };
+  const dangling = { ...workflow, edges: [{ id: "oops", from: "dm", to: "missing", trigger: "next" }] };
+  const broken = await api("/campaigns", "POST", { ...campaign, workflow_json: dangling }, 400);
+  expect(broken.errors).toContainEqual({ edgeId: "oops", reason: expect.any(String) });
+  const bad = await api("/campaigns", "POST", { ...campaign, workflow_json: invalid }, 400);
+  expect(bad.errors).toContainEqual({ nodeId: "lost", reason: expect.any(String) });
+  const created = await api("/campaigns", "POST", campaign, 201);
+  const path = "/campaigns/" + created.id;
+  expect(await api("/campaigns")).toHaveLength(1);
+  await api(path, "PATCH", { workflow_json: invalid }, 400);
+  await api(path, "PATCH", { name: "Renamed" });
+  expect((await api(path)).name).toBe("Renamed");
+  await api(path + "/enrollments", "POST", { streamerIds: [sky.id, randomUUID()] }, 400);
+  expect(await api("/enrollments")).toHaveLength(0);
+  const batch = await api(path + "/enrollments", "POST", { streamerIds: [sky.id, other.id, sky.id] }, 201);
+  expect(batch.skipped).toBe(1);
+  expect(await api(path + "/enrollments", "POST", { streamerId: sky.id })).toEqual({ enrollments: [], skipped: 1 });
+  expect(await api("/enrollments?status=active&campaignId=" + created.id)).toHaveLength(2);
+  await api("/enrollments?status=bad", "GET", undefined, 400);
+  const id = batch.enrollments[0].id;
+  const before = await detail(id);
+  expect(before.enrollment).toMatchObject({ status: "active", current_node_id: "dm" });
+  expect(before.campaign.id).toBe(created.id);
+  await api("/enrollments/" + id + "/stop", "POST", { reason: "opted_out", note: "Requested" });
+  expect(await api("/activity?limit=1")).toMatchObject([{
+    streamer_name: before.streamer.name, campaign_name: "Renamed", details: { note: "Requested" },
+  }]);
+  await api("/activity?limit=0", "GET", undefined, 400);
+  expect((await detail(id)).enrollment.next_action_at).toBeNull();
+  await pool.query("UPDATE campaigns SET workflow_json = $1 WHERE id = $2", [invalid, created.id]);
+  await api(path + "/enrollments", "POST", { streamerId: sky.id }, 400);
+});
+
+it("runs the enrolled graph through wait, timeout, follow-up and completion despite later edits", async () => {
+  const id = await enroll();
+  await pool.query(`UPDATE enrollments SET context_json = context_json || '{"custom":"today"}'::jsonb`);
+  const { campaign } = await detail(id);
+  await api("/campaigns/" + campaign.id, "PATCH", {
+    workflow_json: { startNodeId: "end", nodes: [{ id: "end", type: "end" }], edges: [] },
+  });
+  await tick();
+  expect(calls[0]?.body).toBe("Hi Sky Book a call today ");
+  expect((await detail(id)).enrollment).toMatchObject({ status: "waiting", current_node_id: "delay" });
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("waiting");
+  await due(id);
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("awaiting_reply");
+  await due(id);
+  await tick();
+  expect((await detail(id)).enrollment.current_node_id).toBe("follow");
+  await tick();
+  const result = await detail(id);
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({ event_type: "timeout" }));
+  expect(result.enrollment).toMatchObject({ status: "completed", next_action_at: null });
+  expect(result.messages).toMatchObject([
+    { channel: "discord", provider_message_id: "dm" },
+    { channel: "email", email_message_id: "<mail>" },
+  ]);
+});
+
+it.each(["goal_met", "opt_out"] as const)("lets %s win between claim and dispatch and stays stopped", async classification => {
+  const id = await enroll();
+  const [job] = await claimDue(1);
+  expect((await detail(id)).messages[0].delivery_status).toBe("pending");
+  await inbound({ enrollmentId: id, classification });
+  await dispatch(job!, registry);
+  await inbound({ enrollmentId: id });
+  await tick();
+  expect(calls).toHaveLength(0);
+  const result = await detail(id);
+  expect(result.enrollment).toMatchObject({
+    status: classification === "goal_met" ? "completed" : "opted_out", next_action_at: null,
+  });
+  expect(result.messages[0].delivery_status).toBe("failed");
+});
+
+it("waits for an overlapping inbound transaction before the final eligibility check", async () => {
+  const id = await enroll();
+  const [job] = await claimDue(1);
+  const gate = await pool.connect();
+  // Block the inbound log after the handler locks the enrollment. Wait for the
+  // dispatch read to queue behind that writer before letting the stop commit.
+  async function blockedBy(pid: number) {
+    const { rows } = await pool.query(
+      "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid]);
+    return rows[0]?.pid;
+  }
+  let incoming;
+  let delivery;
+  try {
+    await gate.query("BEGIN");
+    await gate.query("LOCK TABLE activity_logs IN SHARE MODE");
+    const { rows: [gateSession] } = await gate.query("SELECT pg_backend_pid() AS pid");
+    incoming = inbound({ enrollmentId: id, classification: "goal_met" });
+    const writer = await vi.waitUntil(() => blockedBy(gateSession.pid));
+    delivery = dispatch(job!, registry);
+    await vi.waitUntil(() => blockedBy(writer));
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+    await Promise.all([incoming, delivery]);
+  }
+  expect(calls).toHaveLength(0);
+  expect((await detail(id)).enrollment.status).toBe("completed");
+});
+
+it("rechecks a newer inbound timestamp even when status is unchanged", async () => {
+  const id = await enroll();
+  const [job] = await claimDue(1);
+  await pool.query("UPDATE enrollments SET last_inbound_at = clock_timestamp()");
+  await dispatch(job!, registry);
+  expect(calls).toHaveLength(0);
+  expect((await detail(id)).enrollment.next_action_at).toBeNull();
+});
+
+it("allows an inbound stop during provider I/O, retaining the actual delivery outcome", async () => {
+  const id = await enroll();
+  send = async () => {
+    await inbound({ enrollmentId: id, classification: "opt_out" });
+    return sent;
+  };
+  await tick();
+  await tick();
+  const result = await detail(id);
+  expect(result.enrollment).toMatchObject({ status: "opted_out", next_action_at: null });
+  expect(result.messages[0].delivery_status).toBe("sent");
+  expect(calls).toHaveLength(1);
+});
+
+it.each(["pending", "sent"])("never re-emits a %s key after a restart", async status => {
+  const id = await enroll();
+  await claimDue(1);
+  await pool.query("UPDATE messages SET delivery_status = $1", [status]);
+  await due(id);
+  await tick();
+  await tick();
+  expect(calls).toHaveLength(0);
+  const result = await detail(id);
+  expect(result.messages).toHaveLength(1);
+  if (status === "sent") expect(result.enrollment.status).toBe("waiting");
+  else expect(result.enrollment.next_action_at).toBeNull();
+});
+
+it.each([true, false])("preserves both delivery attempts with Discord contact present = %s", async present => {
+  const id = await enroll();
+  if (!present) await pool.query("UPDATE streamers SET discord_id = NULL");
+  send = async channel => channel === "discord" ? closed : sent;
+  await tick();
+  const result = await detail(id);
+  expect(result.messages).toMatchObject([
+    { delivery_status: "failed", idempotency_key: id + ":dm:discord" },
+    { delivery_status: "sent", idempotency_key: id + ":dm:email" },
+  ]);
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({
+    event_type: "send_failed", details: expect.objectContaining({ code: present ? "CLOSED_DM" : "MISSING_CONTACT" }),
+  }));
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({ event_type: "sent" }));
+  expect(calls.map(call => call.channel)).toEqual(present ? ["discord", "email"] : ["email"]);
+});
+
+it("fails explicitly without configured runtime adapters", async () => {
+  const id = await enroll();
+  await tickOnce();
+  const result = await detail(id);
+  expect(result.enrollment.status).toBe("failed");
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({
+    details: expect.objectContaining({ code: "CHANNEL_UNCONFIGURED" }),
+  }));
+});
+
+it("uses on_failure when no fallback channel exists", async () => {
+  const graph = structuredClone(workflow);
+  delete graph.nodes[0]!.fallbackChannel;
+  graph.edges.push({ id: "g", from: "dm", to: "done", trigger: "on_failure" });
+  const id = await enroll(undefined, graph);
+  send = async () => closed;
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("completed");
+  expect(calls).toHaveLength(1);
+});
+
+it("backs off exponentially for three retries and escalates to the backup channel", async () => {
+  const id = await enroll();
+  send = async channel => channel === "discord" ? limited : sent;
+  for (const [index, delay] of [1000, 2000, 4000].entries()) {
+    await tick();
+    const { rows: [state] } = await pool.query(
+      `SELECT retry_count, extract(epoch FROM next_action_at -
+         (context_json->>'scheduledAt')::timestamptz) * 1000 AS delay FROM enrollments`);
+    expect(state.retry_count).toBe(index + 1);
+    expect(Math.abs(Number(state.delay) - delay)).toBeLessThan(10);
+    await due(id);
+  }
+  await tick();
+  expect(calls.map(call => call.channel)).toEqual(["discord", "discord", "discord", "discord", "email"]);
+  expect((await detail(id)).enrollment.retry_count).toBe(0);
+});
+
+it("retries only the failed backup channel and retains its original key", async () => {
+  const id = await enroll();
+  send = async channel => channel === "discord" ? closed : limited;
+  await tick();
+  await due(id);
+  send = async () => sent;
+  await tick();
+  expect(calls.map(call => call.channel)).toEqual(["discord", "email", "email"]);
+  expect(calls[1]!.idempotencyKey).toBe(calls[2]!.idempotencyKey);
+  expect((await detail(id)).messages).toHaveLength(2);
+});
+
+it("cancels retry backoff when a reply arrives", async () => {
+  const id = await enroll();
+  send = async () => limited;
+  await tick();
+  await inbound();
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("completed");
+  expect(calls).toHaveLength(1);
+});
+
+it.each(["waiting", "awaiting_reply"])("takes a reply branch while %s", async status => {
+  const id = await enroll();
+  await tick();
+  if (status === "awaiting_reply") {
+    await due(id);
+    await tick();
+  }
+  expect((await detail(id)).enrollment.status).toBe(status);
+  await inbound();
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("completed");
+  expect(calls).toHaveLength(1);
+});
+
+it("matches email threads across campaigns, verifies senders, deduplicates and holds ambiguous replies", async () => {
+  const id = await enroll();
+  send = async channel => channel === "discord" ? closed : sent;
+  await tick();
+  const other = await enroll((await detail(id)).streamer.id);
+  const event = { channel: "email", sender: "sky@example.org", inReplyTo: "<mail>", providerEventId: "evt" } as const;
+  expect(await inbound({ channel: "email", sender: event.sender })).toMatchObject({ enrollmentId: null });
+  expect(await inbound({ ...event, sender: "unknown@example.org", providerEventId: "bad" }))
+    .toMatchObject({ enrollmentId: null });
+  const responses = await Promise.all([inbound(event), inbound(event)]);
+  expect(responses).toContainEqual({ duplicate: true });
+  expect(responses).toContainEqual({ duplicate: false, enrollmentId: id });
+  expect((await detail(id)).messages).toHaveLength(3);
+  expect((await detail(other)).enrollment.last_inbound_at).toBeNull();
+  expect((await detail(id)).enrollment.status).toBe("completed");
+});
+
+it("skips locked work and lets concurrent workers dispatch a due enrollment once", async () => {
+  const id = await enroll();
+  const lock = await pool.connect();
+  try {
+    await lock.query("BEGIN");
+    await lock.query("SELECT id FROM enrollments FOR UPDATE");
+    await tick();
+    expect(calls).toHaveLength(0);
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+  }
+  await Promise.all([tick(), tick()]);
+  expect(calls).toHaveLength(1);
+  expect((await detail(id)).messages).toHaveLength(1);
+});
+
+it("drains the current polling tick on shutdown", async () => {
+  await enroll();
+  const scheduler = createScheduler({ registry });
+  scheduler.start();
+  await scheduler.stop();
+  expect(calls).toHaveLength(1);
+});
