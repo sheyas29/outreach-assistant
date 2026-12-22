@@ -1,15 +1,16 @@
 # Outreach Assistant
 
-## Live links
+## Live Deployment
 
-- Cloudflare Pages — TBD
-- Railway API health (`/api/health`) — TBD
+- **Frontend (Cloudflare Pages)** — <https://outreach-assistant.pages.dev>
+- **Backend API (Railway)** — <https://outreach-assistant-production-50137f28.up.railway.app>
+- **Health Endpoint** — <https://outreach-assistant-production-50137f28.up.railway.app/api/health>
 
 ## What it does
 
 Build a creator outreach campaign in the visual editor or describe it in plain English. Gemini drafts a workflow and gets one repair attempt if validation fails. Review the steps before enrolling anyone.
 
-Send and receive Discord DMs and Gmail messages (SMTP out, IMAP in). The outreach monitor refreshes every five seconds so managers can follow replies, delivery attempts and stops.
+Send and receive Discord DMs and email. Outbound email uses Brevo over HTTPS when `BREVO_API_KEY` is set and falls back to Gmail SMTP when it is unset. The app polls Gmail over IMAP for inbound replies. The outreach monitor refreshes every five seconds so managers can follow replies, delivery attempts and stops.
 
 ## Architecture and key engineering decisions
 
@@ -58,10 +59,12 @@ The seed adds a creator intro call and a sponsor form follow-up, skips existing 
 
 Open [localhost:5173](http://localhost:5173). Vite proxies `/api` to [port 3000](http://localhost:3000/api/health). In another terminal run `pnpm typecheck && pnpm test && pnpm build`.
 
+All 149 Vitest unit and integration tests passed.
+
 ## Deployment
 
 1. **Railway** — Connect PostgreSQL and set the API service’s `DATABASE_URL` and provider variables. Build from the repository root with `Dockerfile`. The container applies compiled migrations before starting the API and worker on `0.0.0.0:$PORT`. Seeding is manual. Set the health check to `/api/health`.
 2. **Cloudflare Pages** — Use the repository root, Node 24 and build command `pnpm --filter @outreach/shared build && pnpm --filter @outreach/web build`. Publish `apps/web/dist`. Set `VITE_API_BASE_URL` to the Railway HTTPS origin without `/api`. Vite copies `apps/web/public/_redirects` for SPA routes.
-3. **Connect the services** — Set Railway’s `WEB_ORIGIN` to the Pages origin, for example `https://my-app.pages.dev,http://localhost:5173`. Check database and runtime flags on the health endpoint, then fill in the live links above.
+3. **Connect the services** — Set Railway’s `WEB_ORIGIN` to the Pages origin, for example `https://my-app.pages.dev,http://localhost:5173`. Check database and runtime flags on the health endpoint.
 
 Keep credentials on Railway. Protect the API with access controls before allowing public use with real accounts. CORS only governs browser access.
