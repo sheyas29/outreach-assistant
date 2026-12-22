@@ -1,0 +1,16 @@
+**/node_modules
+**/dist
+.git
+**/.env
+**/.env.*
+!**/.env.example
+**/*.log
+**/*.tmp
+**/*.temp
+**/tmp
+**/.tmp
+**/temp
+**/coverage
+**/pgdata
+**/.pgdata
+**/outreach-pg

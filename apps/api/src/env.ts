@@ -10,8 +10,9 @@ const interval = z.coerce.number().int().positive().max(2_147_483_647);
 const schema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
-  WEB_ORIGIN: z.url({ protocol: /^https?$/ }).default("http://localhost:5173")
-    .transform(value => new URL(value).origin),
+  WEB_ORIGIN: z.string().default("http://localhost:5173")
+    .transform(value => value.split(",").map(origin => origin.trim()).filter(Boolean))
+    .pipe(z.array(z.url({ protocol: /^https?$/ })).min(1)),
   DISCORD_BOT_TOKEN: optional,
   DISCORD_DEBOUNCE_MS: interval.default(6000),
   DISCORD_MAX_WAIT_MS: interval.default(12000),
@@ -19,7 +20,7 @@ const schema = z.object({
   GMAIL_APP_PASSWORD: optional,
   EMAIL_POLL_MS: interval.default(15000),
   GEMINI_API_KEY: optional,
-  GEMINI_MODEL: optional.transform(value => value || "gemini-helium"),
+  GEMINI_MODEL: optional.transform(value => value || "gemini-3.5-flash-lite"),
 });
 
 const result = schema.safeParse(process.env);

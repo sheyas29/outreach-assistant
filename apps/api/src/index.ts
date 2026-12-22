@@ -26,7 +26,7 @@ const scheduler = createScheduler({ registry });
 runtime.discord = listener;
 runtime.email = poller;
 runtime.scheduler = scheduler;
-const server = app.listen(env.PORT, () => {
+const server = app.listen(env.PORT, "0.0.0.0", () => {
   console.log("API listening on port", env.PORT);
   void listener?.start().catch(() => console.error("Discord login failed. Check bot token and gateway intents."));
   poller?.start();

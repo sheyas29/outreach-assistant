@@ -11,7 +11,8 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "db:migrate": "pnpm --filter @outreach/api db:migrate"
+    "db:migrate": "pnpm --filter @outreach/api db:migrate",
+    "db:seed": "pnpm --filter @outreach/api db:seed"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

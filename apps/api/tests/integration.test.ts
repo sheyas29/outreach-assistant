@@ -119,6 +119,15 @@ beforeEach(async () => {
   send = async channel => channel === "email" ? sent : { ok: true, providerMessageId: "dm" };
 });
 
+it("seeds sample campaigns once without overwriting edits or enrolling anyone", async () => {
+  const { seed } = await import("../src/db/seed.ts");
+  expect((await Promise.all([seed(), seed()])).sort()).toEqual([0, 2]);
+  await pool.query("UPDATE campaigns SET goal = 'Edited'");
+  expect(await seed()).toBe(0);
+  expect((await pool.query("SELECT goal FROM campaigns")).rows).toEqual([{ goal: "Edited" }, { goal: "Edited" }]);
+  expect((await pool.query("SELECT id FROM enrollments")).rows).toEqual([]);
+});
+
 it("validates streamer, campaign and enrollment requests, handles duplicates and records manual stops", async () => {
   await api("/streamers", "POST", { name: "  " }, 400);
   const sky = await api("/streamers", "POST", person, 201);

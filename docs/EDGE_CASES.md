@@ -4,6 +4,8 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 
 | Case | Expected behavior | Status |
 | --- | --- | --- |
+| Browser origin allowlist | Trim comma-separated origins, skip empty entries and return an allow-origin header only for exact matches. | Tested |
+| Repeat sample seed | Preserve existing campaigns by name and create no enrollments. | Tested |
 | Reply arrives as a send becomes due | Recheck status, lease and `last_inbound_at` immediately before sending. Wait for an overlapping inbound writer and cancel superseded work. | Tested |
 | Rapid Discord DM burst | Ignore bots and guilds. Combine one author's messages with newlines after 6 seconds of quiet or 12 seconds total. Store one event keyed by the last DM ID. Flush on shutdown. | Tested |
 | Discord gateway or REST failure | Defer delivery while disconnected. Fall back immediately on 50007, reject 10013, and retry rate limits, server errors and transient network errors. | Tested |

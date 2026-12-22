@@ -9,7 +9,9 @@
     "dev": "node --conditions=development --watch src/index.ts",
     "start": "node dist/index.js",
     "smoke:live": "node --conditions=development src/scripts/smoke-integrations.ts",
-    "db:migrate": "node src/db/migrate.ts"
+    "db:migrate": "node src/db/migrate.ts",
+    "db:migrate:prod": "node dist/db/migrate.js",
+    "db:seed": "node --conditions=development src/db/seed.ts"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",

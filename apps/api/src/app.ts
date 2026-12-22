@@ -15,7 +15,8 @@ export const runtime: {
   scheduler?: { running: boolean };
 } = {};
 export const app = express();
-app.use(cors({ origin: env.WEB_ORIGIN }));
+const allowedOrigins = env.WEB_ORIGIN.map(value => new URL(value).origin);
+app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
 app.use("/api/ai", aiRoutes(gemini));
 app.use("/api", resources, enrollments);

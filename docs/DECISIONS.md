@@ -57,5 +57,5 @@
 ## ADR 010 — Separate configuration from runtime health
 
 - **Context** — Configured credentials alone cannot establish gateway connectivity or prove delivery.
-- **Decision** — Keep configuration flags in `/api/health` and report Discord readiness, IMAP polling and scheduler activity separately under `runtime`. Missing channels retain the registry's explicit failure. Set `GEMINI_MODEL` to override `gemini-helium`.
+- **Decision** — Keep configuration flags in `/api/health` and report Discord readiness, IMAP polling and scheduler activity separately under `runtime`. Missing channels retain the registry's explicit failure. Set `GEMINI_MODEL` to override `gemini-3.5-flash-lite`.
 - **Tradeoff** — Poller activity describes the timer. To check credentials separately, run `pnpm --filter @outreach/api smoke:live` for configuration or append `--live --discord-user <id>` for a Gemini draft, Discord lookup, SMTP verification and IMAP INBOX open. The command sends no outreach and leaves mail flags unchanged.

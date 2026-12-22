@@ -1,7 +1,13 @@
 node_modules
 dist
 .env
-.env.local
+.env.*
+!.env.example
+.tmp/
+tmp/
+.pgdata/
+pgdata/
+outreach-pg/
 *.log
 coverage
 .DS_Store
