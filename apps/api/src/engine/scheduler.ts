@@ -29,6 +29,7 @@ export function createScheduler(options: Options = {}) {
   }
 
   return {
+    get running() { return running; },
     start() {
       if (running) return;
       running = true;

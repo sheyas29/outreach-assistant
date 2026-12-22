@@ -9,6 +9,10 @@ import type { Channel, WorkflowDefinition } from "@outreach/shared";
 import { ChannelRegistry } from "../src/channels/registry.ts";
 import type { SendPayload, SendResult } from "../src/channels/types.ts";
 import type { InboundMessage } from "../src/engine/inbound.ts";
+import { DiscordChannelAdapter } from "../src/channels/discord.ts";
+import { EmailChannelAdapter } from "../src/channels/email.ts";
+import { ImapEmailPoller } from "../src/channels/emailPoller.ts";
+import { classifyInboundReply } from "../src/ai/gemini.ts";
 
 const file = new URL("../../../.env", import.meta.url);
 if (existsSync(file)) process.loadEnvFile(file);
@@ -400,4 +404,97 @@ it("drains the current polling tick on shutdown", async () => {
   scheduler.start();
   await scheduler.stop();
   expect(calls).toHaveLength(1);
+});
+
+it("reports runtime health separately from configured credentials", async () => {
+  expect(await api("/health")).toMatchObject({
+    database: true,
+    integrations: { discord: expect.any(Boolean), email: expect.any(Boolean), gemini: expect.any(Boolean) },
+    runtime: { discordConnected: false, emailPollerActive: false, schedulerRunning: false },
+  });
+});
+
+it("falls back on Discord 50007, identifies the campaign by References and processes a repeated IMAP reply once", async () => {
+  const graph = structuredClone(workflow);
+  graph.edges.find(edge => edge.trigger === "reply")!.to = "follow";
+  const id = await enroll(undefined, graph);
+  const auth = { user: "agency@example.com", pass: "test" };
+  const sendMail = vi.fn().mockResolvedValueOnce({ messageId: "<first@example.com>" })
+    .mockResolvedValueOnce({ messageId: "<second@example.com>" });
+  const channels = new ChannelRegistry([
+    new DiscordChannelAdapter({ users: { fetch: async () => ({ send: vi.fn().mockRejectedValue({ code: 50007 }) }) } }),
+    new EmailChannelAdapter(auth.user, { sendMail }),
+  ]);
+  await tickOnce({ registry: channels });
+  expect(sendMail).toHaveBeenCalledOnce();
+  const other = await enroll((await detail(id)).streamer.id);
+  await pool.query("UPDATE enrollments SET next_action_at = NULL WHERE id = $1", [other]);
+  const source = Buffer.from([
+    "From: Sky <SKY@example.org>", "Message-ID: <answer@example.org>",
+    "In-Reply-To: <unknown@example.org>", "References: <first@example.com> <unknown@example.org>",
+    "", "Maybe", "", "On Monday, Agency wrote:", "> STOP",
+  ].join("\r\n"));
+  const generate = vi.fn().mockResolvedValue({ text: JSON.stringify({
+    classification: "goal_met", confidence: 0.51, reason: "Uncertain booking",
+  }) });
+  const mark = vi.fn().mockResolvedValue(true);
+  const poller = new ImapEmailPoller(auth, event => processInboundMessage(event,
+    input => classifyInboundReply(input, { generate, model: "test" })), 15000, () => ({
+    connect: async () => {}, mailboxOpen: async () => {}, search: async () => [31],
+    fetchOne: async () => ({ source }), messageFlagsAdd: mark, logout: async () => {}, close() {},
+  }));
+  await poller.poll();
+  await poller.poll();
+  expect(mark).toHaveBeenCalledTimes(2);
+  expect(generate).toHaveBeenCalledOnce();
+  expect(JSON.parse(generate.mock.calls[0]![0].contents)).toEqual({
+    campaignGoal: campaign.goal, inboundBody: "Maybe",
+    recentMessages: [{ direction: "outbound", body: expect.stringContaining("Hi Sky") }],
+  });
+  expect((await detail(other)).enrollment.last_inbound_at).toBeNull();
+  const result = await detail(id);
+  expect(result.enrollment).toMatchObject({ status: "active", current_node_id: "follow" });
+  expect(result.messages).toMatchObject([
+    { channel: "discord", delivery_status: "failed" },
+    { channel: "email", email_message_id: "<first@example.com>" },
+    { channel: "email", provider_event_id: "<answer@example.org>", in_reply_to: "<unknown@example.org>" },
+  ]);
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({
+    event_type: "inbound", details: { classification: "reply", confidence: 0.51, reason: expect.stringContaining("Uncertain booking") },
+  }));
+  await tickOnce({ registry: channels });
+  expect(sendMail).toHaveBeenLastCalledWith(expect.objectContaining({
+    inReplyTo: "<answer@example.org>", references: ["<first@example.com>", "<answer@example.org>"],
+  }));
+});
+
+it("deduplicates a debounced Discord opt-out before classification and cancels claimed work", async () => {
+  const id = await enroll();
+  const [job] = await claimDue(1);
+  const event = { channel: "discord", sender: "123", providerEventId: "burst", body: "Hi\nSTOP" } as const;
+  const classify = vi.fn(classifyInboundReply);
+  await processInboundMessage(event, classify);
+  expect(await processInboundMessage(event, classify)).toEqual({ duplicate: true });
+  await dispatch(job!, registry);
+  expect(classify).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(0);
+  expect((await detail(id)).enrollment.status).toBe("opted_out");
+});
+
+it("does not classify conflicting threads or revive a terminal enrollment with a late email", async () => {
+  const first = await enroll();
+  const second = await enroll((await detail(first)).streamer.id);
+  await pool.query(`INSERT INTO messages (enrollment_id, channel, direction, body, delivery_status,
+    email_message_id, idempotency_key) VALUES ($1, 'email', 'outbound', 'Hi', 'sent', '<a>', 'one'),
+    ($2, 'email', 'outbound', 'Hi', 'sent', '<b>', 'two')`, [first, second]);
+  const event = { channel: "email", sender: "sky@example.org", body: "Thanks", providerEventId: "conflict" } as const;
+  const classify = vi.fn();
+  expect(await processInboundMessage({ ...event, inReplyTo: "<a>", references: ["<b>"] }, classify))
+    .toMatchObject({ enrollmentId: null });
+  await api("/enrollments/" + first + "/stop", "POST", { reason: "opted_out" });
+  expect(await processInboundMessage({ ...event, providerEventId: "late", references: ["<a>"] }, classify))
+    .toMatchObject({ enrollmentId: first });
+  expect(classify).not.toHaveBeenCalled();
+  expect((await detail(first)).enrollment.status).toBe("opted_out");
+  expect((await detail(second)).enrollment.last_inbound_at).toBeNull();
 });

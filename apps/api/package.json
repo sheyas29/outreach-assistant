@@ -8,19 +8,27 @@
     "build": "tsc && node -e \"require('node:fs').cpSync('src/db/migrations','dist/db/migrations',{recursive:true})\"",
     "dev": "node --conditions=development --watch src/index.ts",
     "start": "node dist/index.js",
+    "smoke:live": "node --conditions=development src/scripts/smoke-integrations.ts",
     "db:migrate": "node src/db/migrate.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@outreach/shared": "workspace:*",
     "cors": "^2",
+    "discord.js": "^14.28.1",
     "express": "^5",
+    "imapflow": "^2.15.1",
+    "mailparser": "^3.15.8",
+    "nodemailer": "^11.1.0",
     "pg": "^8",
     "zod": "^4"
   },
   "devDependencies": {
-    "@types/node": "^24",
     "@types/cors": "^2",
     "@types/express": "^5",
+    "@types/mailparser": "^3.10.0",
+    "@types/node": "^24",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8",
     "vitest": "^4"
   }

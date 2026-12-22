@@ -41,3 +41,21 @@
 - **Context** — An external send can outlive a polling interval or fail after the provider accepts it.
 - **Decision** — Commit the pending intent and a one-minute lease before dispatch. Recheck eligibility in an autocommit read. Finalize delivery under the enrollment lock, advancing only the current lease. Reuse a failed key for explicit transient retries. Hold expired pending intents for review.
 - **Tradeoff** — Database locks stay short. A stop after the final check can prevent further steps but cannot recall an in-flight request. A crash before dispatch can require review even if the provider received nothing.
+
+## ADR 008 — Inbound event identity and email threads
+
+- **Context** — Discord replies can arrive in fragments and Gmail can return an unread message again after a successful commit.
+- **Decision** — Group direct messages by author in memory, using the last DM ID for the combined event. Poll Gmail INBOX every 15 seconds with a fresh IMAP client and no overlapping polls. Use the normalized Message-ID or an IMAP UID fallback. Mark seen after commit, including confirmed duplicates. Extend ADR 005 to check References as well as In-Reply-To. Rebuild outbound thread headers from the enrollment's recent email history.
+- **Tradeoff** — Graceful shutdown flushes Discord buffers. An abrupt crash can lose an unflushed burst. The UID fallback assumes one mailbox with stable UID validity. Use a dedicated Gmail inbox because unmatched mail is also recorded for review and marked seen.
+
+## ADR 009 — Validate Gemini output before acting
+
+- **Context** — A generated graph can look valid while missing a required outcome. Misclassifying a reply can end outreach early.
+- **Decision** — Request flat JSON and enforce the shared schema and graph rules on the server. Allow one repair. Classify only new replies matched to active work, using the campaign goal, up to six recent messages and the fresh body. Honor explicit opt-out keywords locally. Require confidence of at least 0.75 for model-driven stops and log the decision, score and explanation.
+- **Tradeoff** — The inbound transaction holds the enrollment lock during classification so a concurrent send cannot pass its final check. Limit the classifier to one request with a 10-second timeout. On failure or missing configuration, log the fallback and use the existing reply branch. A workflow can still end through that branch.
+
+## ADR 010 — Separate configuration from runtime health
+
+- **Context** — Configured credentials alone cannot establish gateway connectivity or prove delivery.
+- **Decision** — Keep configuration flags in `/api/health` and report Discord readiness, IMAP polling and scheduler activity separately under `runtime`. Missing channels retain the registry's explicit failure. Set `GEMINI_MODEL` to override `gemini-helium`.
+- **Tradeoff** — Poller activity describes the timer. To check credentials separately, run `pnpm --filter @outreach/api smoke:live` for configuration or append `--live --discord-user <id>` for a Gemini draft, Discord lookup, SMTP verification and IMAP INBOX open. The command sends no outreach and leaves mail flags unchanged.

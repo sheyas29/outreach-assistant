@@ -1,0 +1,89 @@
+import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
+import type { Ingest } from "../engine/inbound.ts";
+import { discordDebounce } from "./discordDebounce.ts";
+import type { ChannelAdapter, SendPayload, SendResult } from "./types.ts";
+
+export function createDiscordClient() {
+  return new Client({
+    intents: [GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.Guilds],
+    partials: [Partials.Channel, Partials.Message],
+    rest: { retries: 0, rejectOnRateLimit: () => true },
+  });
+}
+
+export function discordListener(client: Client, token: string, ingest: Ingest, quietMs?: number, maxWaitMs?: number) {
+  const buffer = discordDebounce(ingest, quietMs, maxWaitMs);
+  const report = () => console.error("Discord gateway error.");
+  return {
+    get connected() { return client.isReady(); },
+    async start() {
+      client.on(Events.Error, report);
+      client.on(Events.MessageCreate, buffer.receive);
+      await client.login(token);
+    },
+    async stop() {
+      client.off(Events.MessageCreate, buffer.receive);
+      try {
+        await buffer.drain();
+      } finally {
+        await client.destroy();
+        client.off(Events.Error, report);
+      }
+    },
+  };
+}
+
+interface DiscordUsers {
+  fetch(id: string): Promise<{ send(body: string): Promise<{ id: string }> }>;
+}
+
+export class DiscordChannelAdapter implements ChannelAdapter {
+  readonly channel = "discord";
+  private readonly client: { users: DiscordUsers; isReady?(): boolean };
+
+  constructor(client: { users: DiscordUsers; isReady?(): boolean }) {
+    this.client = client;
+  }
+
+  isConfigured() { return true; }
+
+  async send({ recipient, body }: SendPayload): Promise<SendResult> {
+    const id = recipient.trim();
+    if (!id) return { ok: false, code: "MISSING_CONTACT", retryable: false, message: "Missing Discord ID." };
+    const invalid = { ok: false, code: "INVALID_RECIPIENT", retryable: false, message: "Invalid Discord ID." } as const;
+    if (!/^[1-9]\d{0,19}$/.test(id) || BigInt(id) > 2n ** 64n - 1n) return invalid;
+    if (this.client.isReady?.() === false) {
+      return { ok: false, code: "NETWORK_ERROR", retryable: true, message: "Discord gateway is not ready." };
+    }
+    let fetching = true;
+    try {
+      const user = await this.client.users.fetch(id);
+      fetching = false;
+      const sent = await user.send(body);
+      return { ok: true, providerMessageId: sent.id };
+    } catch (error) {
+      const { status, code, name, cause } = error as {
+        status?: number; code?: number | string; name?: string; cause?: { code?: string };
+      };
+      const httpStatus = status ?? Number(code);
+      if (Number(code) === 50007) {
+        return { ok: false, code: "CLOSED_DM", retryable: false, message: "Discord DMs closed." };
+      }
+      if (Number(code) === 10013 || (fetching && (status === 400 || status === 404 || Number(code) === 50035))) return invalid;
+      if (httpStatus === 429 || name?.startsWith("RateLimitError")) {
+        return { ok: false, code: "RATE_LIMITED", retryable: true, message: "Discord rate limited." };
+      }
+      if (httpStatus >= 500 && httpStatus < 600) {
+        return { ok: false, code: "PROVIDER_5XX", retryable: true, message: "Discord server error." };
+      }
+      if (status === 401 || status === 403 || code === "TokenInvalid" || code === "TokenMissing") {
+        return { ok: false, code: "CHANNEL_UNCONFIGURED", retryable: false, message: "Check Discord credentials." };
+      }
+      if (status === 408 || name === "AbortError" || name === "TimeoutError" ||
+          /^(E(CONN|HOST|NET|AI_|NOTFOUND|TIMEDOUT|PIPE)|UND_ERR_|ABORT_ERR)/.test(String(code ?? cause?.code))) {
+        return { ok: false, code: "NETWORK_ERROR", retryable: true, message: "Discord connection failed." };
+      }
+      throw new Error("Unknown Discord delivery outcome.");
+    }
+  }
+}

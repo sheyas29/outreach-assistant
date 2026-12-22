@@ -5,7 +5,13 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 | Case | Expected behavior | Status |
 | --- | --- | --- |
 | Reply arrives as a send becomes due | Recheck status, lease and `last_inbound_at` immediately before sending. Wait for an overlapping inbound writer and cancel superseded work. | Tested |
-| Rapid Discord DM burst | Persist each message and process the burst after 5–8 seconds of quiet, restarting the debounce window on each new DM. | Planned |
+| Rapid Discord DM burst | Ignore bots and guilds. Combine one author's messages with newlines after 6 seconds of quiet or 12 seconds total. Store one event keyed by the last DM ID. Flush on shutdown. | Tested |
+| Discord gateway or REST failure | Defer delivery while disconnected. Fall back immediately on 50007, reject 10013, and retry rate limits, server errors and transient network errors. | Tested |
+| Gmail SMTP rejection | Treat bad addresses as permanent and retry 4xx and timeouts. Preserve the thread on follow-up sends. | Tested |
+| Repeated IMAP delivery | Use a fresh connection per non-overlapping poll. Skip self mail, strip quotes, deduplicate by Message-ID or UID, and mark seen only after ingestion. Leave failures unread. | Tested |
+| Email references span campaigns | Match outbound IDs in both thread headers. Hold conflicts, verify the sender and keep late replies on the terminal enrollment. | Tested |
+| Classifier ambiguity or outage | Exact STOP and UNSUBSCRIBE lines win without Gemini. Record confidence and reason. Treat scores below 0.75, missing credentials and model failures as ordinary replies. | Tested |
+| Invalid Gemini draft | Validate the flat response, attempt one repair with the previous output and errors, then return 422 with errors if invalid. Missing credentials return 503. | Tested |
 | Cross-campaign or cross-channel reply collision | Verify the sender, use an exact email thread or a single eligible enrollment, and log ambiguous matches for review. Deduplicate provider events per channel. | Tested |
 | Goal completion or opt-out | Stop pending work. Preserve terminal status on late events and mid-flight delivery results. | Tested |
 | Missing Discord ID or closed DMs | Record both attempts when falling back to Email. Follow the failure branch or fail explicitly if delivery is unavailable. | Tested |
@@ -16,3 +22,5 @@ Status values are **Planned**, **Implemented**, and **Tested**.
 | Repeated enrollment or edited campaign | Skip duplicates and continue existing enrollments on their original graph. | Tested |
 | Invalid workflow graph | The shared validator rejects invalid references, cycles, unreachable steps, and dead-end paths without a valid terminal outcome. | Tested |
 | Invalid workflow at save or activation | Apply shared schema and graph validation at campaign creation, workflow edits, and enrollment regardless of the graph's source. | Tested |
+
+Provider tests use injected clients, local HTTP and PostgreSQL. They do not verify live credentials or delivery.

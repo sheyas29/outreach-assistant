@@ -5,20 +5,37 @@ import { env, integrations } from "./env.ts";
 import { ZodError } from "zod";
 import { resources, InvalidGraph } from "./routes/resources.ts";
 import { enrollments } from "./routes/enrollments.ts";
+import { createGemini } from "./ai/gemini.ts";
+import { aiRoutes } from "./routes/ai.ts";
 
+export const gemini = createGemini(env.GEMINI_API_KEY, env.GEMINI_MODEL);
+export const runtime: {
+  discord?: { connected: boolean };
+  email?: { active: boolean };
+  scheduler?: { running: boolean };
+} = {};
 export const app = express();
 app.use(cors({ origin: env.WEB_ORIGIN }));
 app.use(express.json());
+app.use("/api/ai", aiRoutes(gemini));
 app.use("/api", resources, enrollments);
 
 app.get("/api/health", async (_request, response) => {
+  let database = true;
   try {
     await pool.query("SELECT 1");
-    response.json({ database: true, integrations });
   } catch (error) {
     console.error("Database health check failed", error);
-    response.status(503).json({ database: false, integrations });
+    database = false;
   }
+  response.status(database ? 200 : 503).json({
+    database, integrations,
+    runtime: {
+      discordConnected: runtime.discord?.connected ?? false,
+      emailPollerActive: runtime.email?.active ?? false,
+      schedulerRunning: runtime.scheduler?.running ?? false,
+    },
+  });
 });
 
 const handleError: ErrorRequestHandler = (error, _request, response, next) => {

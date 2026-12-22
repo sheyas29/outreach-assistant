@@ -13,6 +13,7 @@ export interface SendPayload {
   idempotencyKey: string;
   enrollmentId: string;
   inReplyTo?: string;
+  references?: string[];
 }
 
 export interface ChannelAdapter {

@@ -1,5 +1,6 @@
 import type { Channel } from "@outreach/shared";
 import type { PoolClient } from "pg";
+import type { Classification, ReplyInput } from "../ai/gemini.ts";
 import { transaction } from "../db/transaction.ts";
 import { advance, destination, enrollmentQuery, hold, log, stop, type Enrollment } from "./state.ts";
 
@@ -9,20 +10,24 @@ export interface InboundMessage {
   providerMessageId?: string;
   emailMessageId?: string;
   inReplyTo?: string;
+  references?: string[];
   enrollmentId?: string;
   streamerId?: string;
   sender: string;
   body: string;
-  classification: "goal_met" | "opt_out" | "reply";
+  classification?: Classification["classification"];
 }
+
+export type Ingest = (event: InboundMessage) => Promise<unknown>;
 
 async function resolve(client: PoolClient, event: InboundMessage) {
   let target = event.enrollmentId;
-  if (!target && event.channel === "email" && event.inReplyTo) {
+  const thread = [event.inReplyTo, ...(event.references ?? [])].filter(Boolean);
+  if (!target && event.channel === "email" && thread.length) {
     const matches = await client.query<{ enrollment_id: string }>(
       `SELECT DISTINCT enrollment_id FROM messages
-       WHERE channel = 'email' AND direction = 'outbound' AND email_message_id = $1 LIMIT 2`,
-      [event.inReplyTo]);
+       WHERE channel = 'email' AND direction = 'outbound' AND email_message_id = ANY($1::text[]) LIMIT 2`,
+      [thread]);
     if (matches.rows.length > 1) return;
     target = matches.rows[0]?.enrollment_id;
   }
@@ -57,7 +62,8 @@ async function reply(client: PoolClient, row: Enrollment) {
   await hold(client, row.id, "Reply received without a reply branch.");
 }
 
-export async function processInboundMessage(event: InboundMessage) {
+export async function processInboundMessage(event: InboundMessage,
+  classify?: (input: ReplyInput) => Promise<Classification>) {
   return transaction(async client => {
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO messages (channel, direction, sender, body, delivery_status, provider_event_id,
@@ -74,14 +80,23 @@ export async function processInboundMessage(event: InboundMessage) {
       await log(client, null, "unresolved_inbound", { channel: event.channel }, message.id);
       return { duplicate: false, enrollmentId: null };
     }
+    const active = ["active", "waiting", "awaiting_reply"].includes(row.status);
+    let decision: Classification | Pick<Classification, "classification"> = { classification: event.classification ?? "reply" };
+    // Serialize with the final send check. Only a new, matched, active event can invoke the bounded classifier.
+    if (active && classify) {
+      const { rows } = await client.query<ReplyInput["recentMessages"][number]>(
+        `SELECT direction, left(body, 2000) AS body FROM messages WHERE enrollment_id = $1
+           AND delivery_status IN ('sent', 'received') ORDER BY created_at DESC, id DESC LIMIT 6`, [row.id]);
+      decision = await classify({ campaignGoal: row.goal, recentMessages: rows.reverse(), inboundBody: event.body });
+    }
     await client.query("UPDATE messages SET enrollment_id = $2 WHERE id = $1", [message.id, row.id]);
     await client.query(
       `UPDATE enrollments SET last_inbound_at = clock_timestamp(),
          context_json = context_json - 'lease' WHERE id = $1`, [row.id]);
-    await log(client, row.id, "inbound", { classification: event.classification }, message.id);
-    if (["active", "waiting", "awaiting_reply"].includes(row.status)) {
-      if (event.classification === "reply") await reply(client, row);
-      else await stop(client, row.id, event.classification === "goal_met" ? "completed" : "opted_out");
+    await log(client, row.id, "inbound", decision, message.id);
+    if (active) {
+      if (decision.classification === "reply") await reply(client, row);
+      else await stop(client, row.id, decision.classification === "goal_met" ? "completed" : "opted_out");
     }
     return { duplicate: false, enrollmentId: row.id };
   });

@@ -49,6 +49,17 @@ async function prepare(client: PoolClient, row: Enrollment, node: Node,
       [messageId, recipient || null, body]);
   }
 
+  const payload: SendPayload = { enrollmentId: row.id, recipient, body, idempotencyKey };
+  if (channel === "email") {
+    const { rows } = await client.query<{ email_message_id: string }>(
+      `SELECT email_message_id FROM messages WHERE enrollment_id = $1 AND channel = 'email'
+         AND email_message_id IS NOT NULL AND delivery_status IN ('sent', 'received')
+       ORDER BY created_at DESC, id DESC LIMIT 20`, [row.id]);
+    if (rows.length) {
+      payload.references = rows.map(item => item.email_message_id).reverse();
+      payload.inReplyTo = payload.references.at(-1);
+    }
+  }
   const lease = randomUUID();
   await client.query(
     `UPDATE enrollments SET next_action_at = now() + interval '1 minute',
@@ -56,7 +67,7 @@ async function prepare(client: PoolClient, row: Enrollment, node: Node,
      WHERE id = $1`, [row.id, lease, channel]);
   return {
     row, node, channel, messageId, lease,
-    payload: { enrollmentId: row.id, recipient, body, idempotencyKey },
+    payload,
   };
 }
 
