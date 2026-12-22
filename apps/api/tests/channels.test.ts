@@ -185,24 +185,59 @@ describe("Gmail", () => {
   });
 
   it("closes a failed IMAP connection when logout is unavailable", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const close = vi.fn();
     const client = {
       connect: vi.fn().mockRejectedValue(new Error("connection failed")), mailboxOpen: vi.fn(),
-      search: vi.fn(), fetchOne: vi.fn(), messageFlagsAdd: vi.fn(),
+      search: vi.fn(), fetchAll: vi.fn(), fetchOne: vi.fn(), messageFlagsAdd: vi.fn(),
       logout: vi.fn().mockRejectedValue(new Error("offline")), close,
     };
     await expect(withInbox(client)).rejects.toThrow("connection failed");
     expect(close).toHaveBeenCalledOnce();
     expect(client.mailboxOpen).not.toHaveBeenCalled();
+    expect(error.mock.calls).toEqual([["Gmail IMAP failed to", "connect"], ["Gmail IMAP logout failed."]]);
+  });
+
+  it("screens the newest reply first and scopes ignored UIDs to the mailbox validity", async () => {
+    const thread = "<123@smtp-relay.mailin.fr>";
+    const headers = Buffer.from([
+      "From: Sky <SKY@example.org>", "References: " + thread, "In-Reply-To: " + thread, "", "",
+    ].join("\r\n"));
+    let unread = [...Array.from({ length: 273 }, (_, i) => i + 1), 3370];
+    let uidValidity = 1n;
+    const client = {
+      connect: async () => {}, mailboxOpen: async () => ({ uidValidity }), search: async () => unread,
+      fetchAll: vi.fn(async (uids: number[]) => [...uids].reverse().map(uid => ({
+        uid, headers: uid === 3370 ? headers : Buffer.from("From: personal@example.org\r\n\r\n"),
+      }))),
+      fetchOne: vi.fn(async () => ({ source: Buffer.concat([headers, Buffer.from("Please unsubscribe me.")]) })),
+      messageFlagsAdd: vi.fn().mockResolvedValue(true), logout: async () => {}, close() {},
+    };
+    const ingest = vi.fn();
+    const relevant = vi.fn(async (event: { sender: string }) => event.sender === "sky@example.org");
+    const poller = new ImapEmailPoller(auth, ingest, relevant, 15000, () => client);
+    await poller.poll();
+    expect(relevant.mock.calls[0]![0]).toMatchObject({ sender: "sky@example.org", inReplyTo: thread, references: [thread] });
+    expect(ingest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ body: "Please unsubscribe me." }));
+    expect(client.fetchAll.mock.calls[0]![0]).toHaveLength(25);
+    unread = [273, 3371];
+    await poller.poll();
+    expect(client.fetchAll.mock.calls[1]![0]).toEqual([3371]);
+    uidValidity++;
+    await poller.poll();
+    expect(client.fetchAll.mock.calls[2]![0]).toEqual([3371, 273]);
+    expect(client.fetchOne).toHaveBeenCalledExactlyOnceWith(3370, { source: true }, { uid: true });
+    expect(client.messageFlagsAdd).toHaveBeenCalledExactlyOnceWith(3370, ["\\Seen"], { uid: true });
   });
 
   it("serializes polls, skips self mail and leaves failed ingestion unseen for the next client", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const ingest = vi.fn().mockRejectedValueOnce(new Error("DB unavailable")).mockResolvedValueOnce({});
     const client = vi.fn(() => ({
-      connect: vi.fn().mockResolvedValue(undefined), mailboxOpen: vi.fn().mockResolvedValue(undefined),
+      connect: vi.fn().mockResolvedValue(undefined), mailboxOpen: vi.fn().mockResolvedValue({ uidValidity: 1n }),
       search: vi.fn().mockResolvedValue([1, 2]),
-      fetchOne: vi.fn(async (uid: number) => ({ source: uid === 1 ? Buffer.from("From: ME@example.org\r\n\r\nSelf") : source })),
+      fetchAll: async () => [{ uid: 1, headers: Buffer.from("From: ME@example.org\r\n\r\n") }, { uid: 2, headers: source }],
+      fetchOne: async () => ({ source }),
       messageFlagsAdd: vi.fn().mockResolvedValue(true), logout: vi.fn().mockResolvedValue(undefined), close: vi.fn(),
     }));
     const poller = new ImapEmailPoller(auth, ingest, async () => true, 15000, client);
@@ -211,7 +246,7 @@ describe("Gmail", () => {
     await Promise.all([poller.poll(), poller.poll()]);
     expect(client).toHaveBeenCalledOnce();
     expect(client.mock.results[0]!.value.messageFlagsAdd).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledOnce();
+    expect(error).toHaveBeenCalledExactlyOnceWith("Gmail IMAP failed to", "ingest reply", "for UID", 2);
     await poller.poll();
     await poller.stop();
     expect(poller.active).toBe(false);

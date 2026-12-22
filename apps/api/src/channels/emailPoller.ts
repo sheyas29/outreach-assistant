@@ -1,3 +1,4 @@
+import { threadKeys } from "./emailThread.ts";
 import type { Pool } from "pg";
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
@@ -15,23 +16,32 @@ export function createImap(auth: GmailAuth) {
 
 interface Inbox {
   connect(): Promise<unknown>;
-  mailboxOpen(path: string): Promise<unknown>;
+  mailboxOpen(path: string): Promise<{ uidValidity: bigint }>;
   search(query: { seen: false }, options: { uid: true }): Promise<number[] | false | undefined>;
+  fetchAll(uids: number[], query: { headers: string[] }, options: { uid: true }):
+    Promise<{ uid: number; headers?: Buffer }[]>;
   fetchOne(uid: number, query: { source: true }, options: { uid: true }): Promise<{ source?: Buffer } | false>;
   messageFlagsAdd(uid: number, flags: string[], options: { uid: true }): Promise<boolean>;
   logout(): Promise<void>;
   close(): void;
 }
 
-export async function withInbox(client: Inbox, work?: (client: Inbox) => Promise<void>) {
+export async function withInbox(client: Inbox, work?: (client: Inbox, validity: bigint) => Promise<void>) {
+  let stage = "connect";
   try {
     await client.connect();
-    await client.mailboxOpen("INBOX");
-    await work?.(client);
+    stage = "open INBOX";
+    const mailbox = await client.mailboxOpen("INBOX");
+    stage = "search unread mail or fetch headers";
+    await work?.(client, mailbox.uidValidity);
+  } catch (error) {
+    console.error("Gmail IMAP failed to", stage);
+    throw error;
   } finally {
     try {
       await client.logout();
     } catch {
+      console.error("Gmail IMAP logout failed.");
       client.close();
     }
   }
@@ -54,11 +64,11 @@ export async function parseReply(source: Buffer, uid: number, self: string): Pro
 
 export function outreachFilter(pool: Pool) {
   return async (event: InboundMessage) => {
-    const thread = [event.inReplyTo, ...(event.references ?? [])].filter(Boolean);
+    const thread = threadKeys(event);
     const result = await pool.query(
-      `SELECT 1 WHERE EXISTS (SELECT 1 FROM streamers WHERE lower(trim(email)) = $1)
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM streamers WHERE lower(btrim(email, ' <>')) = $1)
         OR EXISTS (SELECT 1 FROM messages WHERE channel = 'email' AND direction = 'outbound'
-                   AND email_message_id = ANY($2::text[]))`,
+                   AND lower(btrim(email_message_id, ' <>')) = ANY($2::text[]))`,
       [event.sender, thread]);
     return result.rowCount === 1;
   };
@@ -72,6 +82,8 @@ export class ImapEmailPoller {
   private readonly intervalMs: number;
   private timer?: NodeJS.Timeout;
   private current?: Promise<void>;
+  private validity?: bigint;
+  private skipped = new Set<number>();
   private stopping = false;
 
   constructor(auth: GmailAuth, ingest: Ingest, relevant: (event: InboundMessage) => Promise<boolean>,
@@ -86,21 +98,47 @@ export class ImapEmailPoller {
   get active() { return !!this.timer; }
 
   poll() {
-    this.current ??= withInbox(this.createClient(), async client => {
-      const uids = await client.search({ seen: false }, { uid: true });
-      for (const uid of uids || []) {
+    this.current ??= withInbox(this.createClient(), async (client, validity) => {
+      if (this.validity !== validity) {
+        this.skipped.clear();
+        this.validity = validity;
+      }
+      const unread = await client.search({ seen: false }, { uid: true });
+      if (!unread) throw new Error("IMAP search returned no result");
+      // Bound backfill so arrivals during this scan get a fresh search next tick.
+      const batch = unread.filter(uid => !this.skipped.has(uid)).sort((a, b) => b - a).slice(0, 25);
+      this.skipped = new Set(unread.filter(uid => this.skipped.has(uid)));
+      if (!batch.length || this.stopping) return;
+
+      // ImapFlow uses BODY.PEEK. Finish FETCH before issuing any STORE commands.
+      const rows = await client.fetchAll(batch, {
+        headers: ["From", "Message-ID", "In-Reply-To", "References"],
+      }, { uid: true });
+      const headers = new Map(rows.map(row => [row.uid, row.headers]));
+      for (const uid of batch) {
         if (this.stopping) break;
+        let stage = "read headers";
         try {
-          // Run commands separately. Issuing STORE inside an IMAP fetch iterator can deadlock.
+          const header = headers.get(uid);
+          if (!header) throw new Error("Missing IMAP headers");
+          const preview = await parseReply(header, uid, this.user);
+          stage = "check outreach match";
+          if (!preview || !(await this.relevant(preview))) {
+            this.skipped.add(uid);
+            continue;
+          }
+          stage = "fetch and parse reply";
           const mail = await client.fetchOne(uid, { source: true }, { uid: true });
-          if (!mail || !mail.source) continue;
+          if (!mail || !mail.source) throw new Error("Missing IMAP source");
           const event = await parseReply(mail.source, uid, this.user);
-          if (!event || !(await this.relevant(event))) continue;
+          if (!event) continue;
+          stage = "ingest reply";
           await this.ingest(event);
+          stage = "mark seen";
           const marked = await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true });
           if (!marked) console.warn("Could not mark processed IMAP UID as seen", uid);
         } catch {
-          console.error("IMAP processing failed for UID", uid);
+          console.error("Gmail IMAP failed to", stage, "for UID", uid);
         }
       }
     }).finally(() => { this.current = undefined; });
@@ -111,7 +149,7 @@ export class ImapEmailPoller {
     if (this.active) return;
     this.stopping = false;
     const run = () => {
-      if (!this.current) void this.poll().catch(() => console.error("Gmail IMAP poll failed."));
+      if (!this.current) void this.poll().catch(() => { /* Logged by withInbox. */ });
     };
     this.timer = setInterval(run, this.intervalMs);
     run();

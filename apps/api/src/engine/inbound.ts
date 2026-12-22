@@ -1,3 +1,4 @@
+import { threadKeys } from "../channels/emailThread.ts";
 import type { Channel } from "@outreach/shared";
 import type { PoolClient } from "pg";
 import type { Classification, ReplyInput } from "../ai/gemini.ts";
@@ -22,11 +23,11 @@ export type Ingest = (event: InboundMessage) => Promise<unknown>;
 
 async function resolve(client: PoolClient, event: InboundMessage) {
   let target = event.enrollmentId;
-  const thread = [event.inReplyTo, ...(event.references ?? [])].filter(Boolean);
+  const thread = threadKeys(event);
   if (!target && event.channel === "email" && thread.length) {
     const matches = await client.query<{ enrollment_id: string }>(
       `SELECT DISTINCT enrollment_id FROM messages
-       WHERE channel = 'email' AND direction = 'outbound' AND email_message_id = ANY($1::text[]) LIMIT 2`,
+       WHERE channel = 'email' AND direction = 'outbound' AND lower(btrim(email_message_id, ' <>')) = ANY($1::text[]) LIMIT 2`,
       [thread]);
     if (matches.rows.length > 1) return;
     target = matches.rows[0]?.enrollment_id;
@@ -36,7 +37,7 @@ async function resolve(client: PoolClient, event: InboundMessage) {
   const { rows } = await client.query<Enrollment>(
     `${enrollmentQuery}
      WHERE ($1::uuid IS NULL OR e.streamer_id = $1)
-       AND (($2 = 'discord' AND s.discord_id = $3) OR ($2 = 'email' AND lower(s.email) = lower($3)))
+       AND (($2 = 'discord' AND s.discord_id = $3) OR ($2 = 'email' AND lower(btrim(s.email, ' <>')) = lower($3)))
        AND CASE WHEN $4::uuid IS NULL THEN e.status IN ('active', 'waiting', 'awaiting_reply')
                 ELSE e.id = $4 END
      ORDER BY e.id LIMIT 2 FOR UPDATE OF e`,

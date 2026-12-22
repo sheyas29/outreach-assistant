@@ -425,7 +425,7 @@ it("reports runtime health separately from configured credentials", async () => 
 
 it("leaves unrelated mail unread and only ingests known senders or outbound threads", async () => {
   await enroll();
-  send = async channel => channel === "discord" ? closed : { ...sent, emailMessageId: "<sent@example.org>" };
+  send = async channel => channel === "discord" ? closed : { ...sent, emailMessageId: "SENT@example.org" };
   await tick();
   const mark = vi.fn().mockResolvedValue(true);
   const headers = [
@@ -437,7 +437,8 @@ it("leaves unrelated mail unread and only ingests known senders or outbound thre
   let uids = [1];
   const poller = new ImapEmailPoller({ user: "agency@example.org", pass: "test" },
     processInboundMessage, outreachFilter(pool), 15000, () => ({
-      connect: async () => {}, mailboxOpen: async () => {}, search: async () => uids,
+      connect: async () => {}, mailboxOpen: async () => ({ uidValidity: 1n }), search: async () => uids,
+      fetchAll: async batch => batch.map(uid => ({ uid, headers: Buffer.from(headers[uid - 1] + "\r\n\r\n") })),
       fetchOne: async uid => ({ source: Buffer.from(headers[uid - 1] + "\r\n\r\nHello") }),
       messageFlagsAdd: mark, logout: async () => {}, close() {},
     }));
@@ -449,7 +450,7 @@ it("leaves unrelated mail unread and only ingests known senders or outbound thre
   expect(mark).not.toHaveBeenCalled();
   uids = [2, 3, 4];
   await poller.poll();
-  expect(mark.mock.calls.map(call => call[0])).toEqual(uids);
+  expect(mark.mock.calls.map(call => call[0])).toEqual([4, 3, 2]);
   expect((await pool.query("SELECT 1 FROM messages WHERE direction = 'inbound'")).rowCount).toBe(3);
 });
 
@@ -470,7 +471,7 @@ it("falls back on Discord 50007, identifies the campaign by References and proce
   await pool.query("UPDATE enrollments SET next_action_at = NULL WHERE id = $1", [other]);
   const source = Buffer.from([
     "From: Sky <SKY@example.org>", "Message-ID: <answer@example.org>",
-    "In-Reply-To: <unknown@example.org>", "References: <first@example.com> <unknown@example.org>",
+    "In-Reply-To: <unknown@example.org>", "References: <FIRST@example.com> <unknown@example.org>",
     "", "Maybe", "", "On Monday, Agency wrote:", "> STOP",
   ].join("\r\n"));
   const generate = vi.fn().mockResolvedValue({ text: JSON.stringify({
@@ -479,7 +480,8 @@ it("falls back on Discord 50007, identifies the campaign by References and proce
   const mark = vi.fn().mockResolvedValue(true);
   const poller = new ImapEmailPoller(auth, event => processInboundMessage(event,
     input => classifyInboundReply(input, { generate, model: "test" })), outreachFilter(pool), 15000, () => ({
-    connect: async () => {}, mailboxOpen: async () => {}, search: async () => [31],
+    connect: async () => {}, mailboxOpen: async () => ({ uidValidity: 1n }), search: async () => [31],
+    fetchAll: async () => [{ uid: 31, headers: source }],
     fetchOne: async () => ({ source }), messageFlagsAdd: mark, logout: async () => {}, close() {},
   }));
   await poller.poll();
