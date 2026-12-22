@@ -26,6 +26,7 @@ const schema = z.object({
   EMAIL_POLL_MS: interval.default(15000),
   GEMINI_API_KEY: optional,
   GEMINI_MODEL: optional.transform(value => value || "gemini-3.5-flash-lite"),
+  GEMINI_FALLBACK_MODELS: optional.transform(value => value?.split(",").map(model => model.trim()).filter(Boolean)),
 });
 
 const result = schema.safeParse(process.env);

@@ -24,7 +24,7 @@ async function check(label: string, run: () => Promise<unknown>) {
   }
 }
 
-const ai = createGemini(env.GEMINI_API_KEY, env.GEMINI_MODEL);
+const ai = createGemini(env.GEMINI_API_KEY, env.GEMINI_MODEL, env.GEMINI_FALLBACK_MODELS);
 if (ai) {
   await check(`Gemini (${ai.model})`, () => generateWorkflowFromPrompt({
     prompt: "Invite a streamer to a call by Discord with email fallback. End on reply or after one day.",

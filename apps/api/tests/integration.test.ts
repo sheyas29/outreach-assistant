@@ -199,6 +199,26 @@ it("runs the enrolled graph through wait, timeout, follow-up and completion desp
   ]);
 });
 
+it("opts out before a Gemini 503 can route an unsubscribe email to the reply end", async () => {
+  const id = await enroll();
+  await tick();
+  await tick();
+  await due(id);
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("awaiting_reply");
+  const generate = vi.fn().mockRejectedValue({ status: 503 });
+  await processInboundMessage({
+    channel: "email", sender: "sky@example.org", providerEventId: randomUUID(),
+    body: "Not interested right now, please unsubscribe me.",
+  }, input => classifyInboundReply(input, { model: "test", generate }));
+  const result = await detail(id);
+  expect(generate).not.toHaveBeenCalled();
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({
+    event_type: "inbound", details: expect.objectContaining({ classification: "opt_out", confidence: 1 }),
+  }));
+  expect(result.enrollment).toMatchObject({ status: "opted_out", next_action_at: null });
+});
+
 it.each(["goal_met", "opt_out"] as const)("lets %s win between claim and dispatch and stays stopped", async classification => {
   const id = await enroll();
   const [job] = await claimDue(1);

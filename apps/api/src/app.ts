@@ -8,7 +8,7 @@ import { enrollments } from "./routes/enrollments.ts";
 import { createGemini } from "./ai/gemini.ts";
 import { aiRoutes } from "./routes/ai.ts";
 
-export const gemini = createGemini(env.GEMINI_API_KEY, env.GEMINI_MODEL);
+export const gemini = createGemini(env.GEMINI_API_KEY, env.GEMINI_MODEL, env.GEMINI_FALLBACK_MODELS);
 export const runtime: {
   discord?: { connected: boolean };
   email?: { active: boolean };

@@ -34,9 +34,21 @@ async function post(ai?: Gemini) {
   }
 }
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("workflow generation", () => {
+  it("reports the model that produced the draft after primary retries", async () => {
+    vi.useFakeTimers();
+    const generate = vi.fn<Gemini["generate"]>().mockImplementation(async params => {
+      if (params.model === model) throw Object.assign(new Error(), { status: 503 });
+      return output(valid);
+    });
+    const result = generateWorkflowFromPrompt(input, { model, generate });
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({ model: "gemini-3.1-flash-lite", workflow, repairAttempted: false });
+    expect(generate.mock.calls.map(([params]) => params.model)).toEqual([model, model, model, "gemini-3.1-flash-lite"]);
+  });
+
   it("returns a validated editor draft from a flat response", async () => {
     const generate = vi.fn<Gemini["generate"]>().mockResolvedValue(output(valid));
     expect(await post({ generate, model })).toEqual({
@@ -90,11 +102,57 @@ describe("workflow generation", () => {
 
 describe("reply classification", () => {
   const reply = { campaignGoal: "Book a call", recentMessages: [], inboundBody: "Maybe" };
-  it.each(["STOP", " unsubscribe ", "Hi\nStop!"])("honors %s even if Gemini is unavailable", async inboundBody => {
-    const generate = vi.fn().mockRejectedValue(new Error("offline"));
+  it.each(["STOP", " unsubscribe ", "Hi\nStop!", "Not interested right now, please unsubscribe me.",
+    "I want to opt out", "Opt-out", "Stop emailing me about this", "stop messaging", "Stop contacting us",
+    "Do not contact me again", "Please remove me from your list", "Take me off your list"])
+  ("honors %s even if Gemini is unavailable", async inboundBody => {
+    const generate = vi.fn().mockRejectedValue({ status: 503 });
+    expect(await classifyInboundReply({ ...reply, inboundBody })).toMatchObject({ classification: "opt_out", confidence: 1 });
     expect(await classifyInboundReply({ ...reply, inboundBody }, { model, generate }))
       .toMatchObject({ classification: "opt_out", confidence: 1 });
     expect(generate).not.toHaveBeenCalled();
+  });
+
+  it.each(["don't stop by tomorrow, let's meet Friday", "interested", "Don't unsubscribe me",
+    "Where is the unsubscribe link?", "Don't stop emailing me", "unsubscribe.example.org", "Do not contact me until Friday"])
+  ("leaves %s to the model", async inboundBody => {
+    const decision = { classification: "reply", confidence: 1, reason: "Ordinary reply" };
+    const generate = vi.fn().mockResolvedValue(output(decision));
+    expect(await classifyInboundReply({ ...reply, inboundBody }, { model, generate })).toEqual(decision);
+    expect(generate).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ status: 503 }, { status: 504 }, new TypeError("fetch failed"), new Error("AbortError")])
+  ("recovers after one transient failure %o", async error => {
+    vi.useFakeTimers();
+    const decision = { classification: "goal_met", confidence: 1, reason: "Booked" };
+    const generate = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(output(decision));
+    const result = classifyInboundReply(reply, { model, generate });
+    await vi.advanceTimersByTimeAsync(399);
+    expect(generate).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(101);
+    expect(await result).toEqual(decision);
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips duplicate models and classifies with the first available fallback", async () => {
+    vi.useFakeTimers();
+    const fallback = "gemini-3.8-flash";
+    const generate = vi.fn<Gemini["generate"]>().mockImplementation(async params => {
+      if (params.model !== fallback) throw Object.assign(new Error(), { status: 503 });
+      return output({ classification: "goal_met", confidence: 1, reason: "Booked" });
+    });
+    const result = classifyInboundReply(reply, { model, generate, fallbackModels: [model, fallback] });
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({ classification: "goal_met" });
+    expect(generate.mock.calls.map(([params]) => params.model)).toEqual([model, model, model, fallback]);
+  });
+
+  it.each([400, 401, 403])("stops immediately on HTTP %i", async status => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const generate = vi.fn().mockRejectedValue(Object.assign(new Error("timeout"), { status }));
+    expect((await classifyInboundReply(reply, { model, generate })).reason).toContain(`HTTP ${status}`);
+    expect(generate).toHaveBeenCalledOnce();
   });
 
   it.each(["goal_met", "opt_out"])("enforces the confidence threshold for %s", async classification => {
@@ -107,9 +165,15 @@ describe("reply classification", () => {
   });
 
   it("preserves the HTTP failure without exposing Gemini payloads", async () => {
+    vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const generate = vi.fn().mockRejectedValue(Object.assign(new Error("secret"), { status: 429 }));
-    const result = await classifyInboundReply(reply, { model, generate });
+    const pending = classifyInboundReply(reply, { model, generate });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(generate.mock.calls.map(([params]) => params.model)).toEqual([
+      model, model, model, "gemini-3.1-flash-lite", "gemini-3.8-flash",
+    ]);
     expect(result.reason).toContain("HTTP 429");
     expect(JSON.stringify([result, warn.mock.calls])).not.toContain("secret");
   });
