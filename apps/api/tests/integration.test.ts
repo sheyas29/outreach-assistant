@@ -338,6 +338,8 @@ it("uses on_failure when no fallback channel exists", async () => {
   await tick();
   expect((await detail(id)).enrollment.status).toBe("completed");
   expect(calls).toHaveLength(1);
+  await pool.query("INSERT INTO activity_logs (event_type) SELECT 'waiting' FROM generate_series(1, 501)");
+  expect((await api("/enrollments"))[0].via_backup).toBe(true);
 });
 
 it("backs off exponentially for three retries and escalates to the backup channel", async () => {
@@ -632,6 +634,38 @@ it("takes an explicit review branch without completing the goal or sending a dra
   await tick();
   expect((await detail(id)).enrollment).toMatchObject({ status: "active", current_node_id: "operator", next_action_at: null });
   expect(calls).toHaveLength(1);
+});
+
+it("serializes fresh Gemini advice and replaces it on a second Discord reply during review", async () => {
+  const graph = structuredClone(workflow);
+  graph.nodes.push({ type: "review", id: "operator" });
+  graph.edges.find(e => e.trigger === "reply")!.to = "operator";
+  const id = await enroll(undefined, graph);
+  await tick();
+  const generate = vi.fn();
+  for (const body of ["still working on it, will send by tonight", "Can I send it tomorrow?"]) {
+    const nextMove = { ...move, summaryLine: body, needsManualInfo: false };
+    generate.mockResolvedValueOnce({ text: JSON.stringify({
+      classification: "reply", confidence: 0.95, reason: "Pending", nextMove,
+    }) });
+    await processInboundMessage({ channel: "discord", sender: "123", providerEventId: randomUUID(), body },
+      input => classifyInboundReply(input, { generate, model: "test" }));
+    const result = await detail(id);
+    expect(result.enrollment.next_action_at).toBeNull();
+    expect(result.activity_logs.findLast((e: { event_type: string }) => e.event_type === "inbound").details)
+      .toMatchObject({ confidence: 0.95, nextMove });
+    expect(result.nextMove).toEqual(nextMove);
+  }
+  expect(generate).toHaveBeenCalledTimes(2);
+  generate.mockResolvedValueOnce({ text: JSON.stringify({
+    classification: "reply", confidence: 0.95, reason: "Pending", nextMove: { ...move, suggestedDelaySeconds: -1 },
+  }) });
+  await processInboundMessage({ channel: "discord", sender: "123", providerEventId: randomUUID(), body: "Still pending" },
+    input => classifyInboundReply(input, { generate, model: "test" }));
+  const result = await detail(id);
+  expect(result.nextMove).toBeNull();
+  expect(result.activity_logs.findLast((e: { event_type: string }) => e.event_type === "inbound").details)
+    .toMatchObject({ classification: "reply", confidence: 0.95, nextMove: null });
 });
 
 it("classifies a second reply while paused, clears stale guidance and rejects a late continuation", async () => {

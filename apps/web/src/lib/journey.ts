@@ -268,7 +268,8 @@ export function buildRunJourney(
   const retry = run?.retry_count && (runtimeId || step?.type === "send") ? "Retry " + run.retry_count : "";
   const branched = graph.edges.some((e) => e.trigger === "reply");
   const failurePath = graph.edges.some((e) => e.trigger === "on_failure");
-  const viaBackup = history.backups.size > 0 || events.some((e) => e.event_type === "on_failure");
+  const viaBackup =
+    !!run?.via_backup || history.backups.size > 0 || events.some((e) => e.event_type === "on_failure");
   let state: JourneyState = run ? "active" : "planned";
   if (stopped) state = status;
   else if (listening) state = "listening";

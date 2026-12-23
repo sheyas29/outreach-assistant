@@ -40,14 +40,18 @@ enrollments.get("/enrollments", async (request, response) => {
     status: EnrollmentStatusSchema.optional(),
   }).parse(request.query);
   const result = await pool.query(
-    `SELECT e.*, CASE WHEN e.next_action_at IS NULL AND e.status IN ('active','waiting','awaiting_reply')
+    `SELECT e.*, (backup.enrollment_id IS NOT NULL) AS via_backup,
+       CASE WHEN e.next_action_at IS NULL AND e.status IN ('active','waiting','awaiting_reply')
                          AND NOT (e.context_json ? 'runtimeStepId')
        THEN (SELECT CASE WHEN details->'nextMove'->>'recommendedAction' IS NOT NULL THEN
                jsonb_build_object('recommendedAction', details->'nextMove'->>'recommendedAction',
                'suggestedDelaySeconds', details->'nextMove'->'suggestedDelaySeconds')
                END FROM activity_logs WHERE enrollment_id = e.id AND event_type IN ('inbound','continuation_added','sent')
              ORDER BY created_at DESC, id DESC LIMIT 1) END AS review_hint
-     FROM enrollments e WHERE ($1::uuid IS NULL OR campaign_id = $1)
+     FROM enrollments e LEFT JOIN (
+       SELECT DISTINCT enrollment_id FROM activity_logs WHERE event_type IN ('fallback', 'on_failure')
+     ) backup ON backup.enrollment_id = e.id
+     WHERE ($1::uuid IS NULL OR campaign_id = $1)
        AND ($2::text IS NULL OR status = $2) ORDER BY e.created_at DESC, e.id`,
     [filters.campaignId, filters.status]);
   response.json(result.rows);

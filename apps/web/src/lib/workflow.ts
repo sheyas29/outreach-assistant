@@ -13,8 +13,11 @@ export const steps = {
   review: "Human review",
   end: "End workflow",
 };
-export function generatedDraft({ name, goal, workflow }: { name: string; goal: string; workflow: Graph }) {
-  return { name, goal, workflow_json: workflow };
+export function generatedDraft(
+  { name, goal, workflow }: { name: string; goal: string; workflow: Graph },
+  manual = { name: "", goal: "" },
+) {
+  return { name: manual.name.trim() || name, goal: manual.goal.trim() || goal, workflow_json: workflow };
 }
 export const paths: Record<Step["type"], Trigger[]> = {
   send: ["next", "on_failure"],

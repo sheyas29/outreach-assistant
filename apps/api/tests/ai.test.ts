@@ -74,6 +74,15 @@ describe("workflow generation", () => {
     expect(draft.workflow.nodes).toEqual(branch.nodes);
   });
 
+  it("keeps the original timeout destination when repair redirects it to review", async () => {
+    const extra = { id: "invalid", trigger: "next", from: "operator", to: "end" };
+    const changed = { ...branch, nodes: [workflow.nodes[0], branch.nodes[2]],
+      edges: [branch.edges[0], { ...workflow.edges[1], to: "operator" }] };
+    const generate = vi.fn().mockResolvedValueOnce(output({ ...branch, edges: [...branch.edges, extra] }))
+      .mockResolvedValueOnce(output(changed));
+    expect((await generateWorkflowFromPrompt(requested, { generate, model })).workflow.edges).toEqual(branch.edges);
+  });
+
   it("repairs even a structurally valid linear response when a handoff was requested", async () => {
     const generate = vi.fn().mockResolvedValue(output(linear));
     const draft = await generateWorkflowFromPrompt(requested, { generate, model });
@@ -171,14 +180,32 @@ describe("reply classification", () => {
     const generate = vi.fn().mockResolvedValue(output(withMove));
     expect(await classifyInboundReply(reply, { generate, model })).toEqual(withMove);
     expect(generate).toHaveBeenCalledOnce();
-    expect(generate.mock.calls[0]![0].config.responseSchema.properties.nextMove).toBeDefined();
+    const schema = generate.mock.calls[0]![0].config.responseSchema;
+    expect(schema.required).toContain("nextMove");
+    expect(schema.properties.nextMove.nullable).not.toBe(true);
+  });
+  it("diagnoses omitted advice without exposing the payload or changing confidence", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const generate = vi.fn().mockResolvedValue(output({ classification: "reply", confidence: 0.95, reason: "private" }));
+    expect((await classifyInboundReply(reply, { generate, model })).confidence).toBe(0.95);
+    expect(warn).toHaveBeenCalledWith({ event: "next_move", reason: "missing_field" });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
   });
   it.each([{ suggestedDelaySeconds: 2592001 }, { suggestedDelaySeconds: -1 }, { suggestedDelaySeconds: 1.5 },
     { recommendedAction: "send" }, { summaryLine: "x".repeat(241) }, { unexpected: true }])
   ("discards only malformed advice %o", async invalid => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const generate = vi.fn().mockResolvedValue(output({ ...withMove, nextMove: { ...nextMove, ...invalid } }));
     expect(await classifyInboundReply(reply, { generate, model })).toEqual({ ...withMove, nextMove: null });
+    expect(warn).toHaveBeenCalledWith({ event: "next_move", reason: "schema_mismatch" });
     expect(generate).toHaveBeenCalledOnce();
+  });
+  it("logs a parse error without including malformed response text", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const generate = vi.fn().mockResolvedValue({ text: "private response" });
+    expect(await classifyInboundReply(reply, { generate, model })).toMatchObject({ confidence: 0, nextMove: null });
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ reason: "parse_error" }));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
   });
   it("falls back to manual review when the classifier times out", async () => {
     vi.useFakeTimers();
@@ -226,11 +253,11 @@ describe("reply classification", () => {
     const fallback = "gemini-3.8-flash";
     const generate = vi.fn<Gemini["generate"]>().mockImplementation(async params => {
       if (params.model !== fallback) throw Object.assign(new Error(), { status: 503 });
-      return output({ classification: "goal_met", confidence: 1, reason: "Booked" });
+      return output(withMove);
     });
     const result = classifyInboundReply(reply, { model, generate, fallbackModels: [model, fallback] });
     await vi.runAllTimersAsync();
-    expect(await result).toMatchObject({ classification: "goal_met" });
+    expect(await result).toEqual(withMove);
     expect(generate.mock.calls.map(([params]) => params.model)).toEqual([model, model, model, fallback]);
   });
 

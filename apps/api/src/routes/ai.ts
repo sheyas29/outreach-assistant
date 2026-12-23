@@ -12,6 +12,7 @@ export function aiRoutes(ai?: Gemini) {
       if (error instanceof InvalidGeneration) {
         return response.status(422).json({ error: error.message, errors: error.errors, repairAttempted: true });
       }
+      console.warn({ event: "workflow_generation", reason: "provider_error" });
       response.status(502).json({ error: "Gemini workflow generation failed.", model: ai.model });
     }
   });

@@ -206,6 +206,7 @@ function Editor({ source }: { source?: Campaign }) {
     workflow_json: source?.workflow_json ?? initial,
   }));
   const { name, goal, workflow_json: graph } = form;
+  const manual = useRef({ name: source?.name ?? "", goal: source?.goal ?? "" });
   const [prompt, setPrompt] = useState("");
   const [generation, setGeneration] = useState(0);
   const [repair, setRepair] = useState(false);
@@ -244,8 +245,8 @@ function Editor({ source }: { source?: Campaign }) {
     )
       return;
     void generate.run(async () => {
-      const data = await api.generate(prompt.trim(), goal.trim() || undefined);
-      setForm(generatedDraft(data));
+      const data = await api.generate(prompt.trim(), manual.current.goal.trim() || undefined);
+      setForm(generatedDraft(data, manual.current));
       setDirty(true);
       setGeneration((g) => g + 1);
       setRepair(data.repairAttempted);
@@ -325,6 +326,7 @@ function Editor({ source }: { source?: Campaign }) {
               placeholder="e.g. Creator partnerships"
               value={name}
               onChange={(e) => {
+                manual.current.name = e.target.value;
                 setForm({ ...form, name: e.target.value });
                 setDirty(true);
               }}
@@ -336,6 +338,7 @@ function Editor({ source }: { source?: Campaign }) {
               placeholder="e.g. Book an intro call"
               value={goal}
               onChange={(e) => {
+                manual.current.goal = e.target.value;
                 setForm({ ...form, goal: e.target.value });
                 setDirty(true);
               }}

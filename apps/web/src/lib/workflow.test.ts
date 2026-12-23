@@ -6,6 +6,10 @@ describe("Workflow editor", () => {
     const response = { name: "Launch", goal: "Book a call", workflow: initial, repairAttempted: true };
     const form = generatedDraft(response);
     expect(form).toEqual({ name: "Launch", goal: "Book a call", workflow_json: initial });
+    expect(generatedDraft(response, { name: "Custom", goal: "" })).toMatchObject({
+      name: "Custom", goal: response.goal,
+    });
+    expect(generatedDraft(response, { name: "", goal: "New goal" }).goal).toBe("New goal");
     form.goal = "Edited before save";
     expect(response.goal).toBe("Book a call");
   });

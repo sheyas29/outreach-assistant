@@ -39,6 +39,7 @@ export interface Enrollment {
     lease?: string;
     runtimeStepId?: string;
   };
+  via_backup?: boolean;
   review_hint?: Pick<NextMove, "recommendedAction" | "suggestedDelaySeconds"> | null;
 }
 export interface Message {
