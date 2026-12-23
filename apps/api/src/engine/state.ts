@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 
 export type Node = WorkflowDefinition["nodes"][number];
 type Trigger = WorkflowDefinition["edges"][number]["trigger"];
-export type StopReason = "completed" | "opted_out" | "failed";
+export type StopReason = "completed" | "stopped" | "opted_out" | "failed";
 
 export interface Enrollment {
   id: string;
@@ -102,7 +102,7 @@ export async function enter(client: PoolClient, row: Enrollment, nodeId: string)
   }
   await schedule(client, row.id, nodeId);
   if (node.type === "review") await hold(client, row.id, "This step requires human review.", nodeId);
-  if (node.type === "end") await stop(client, row.id, "completed");
+  if (node.type === "end") await stop(client, row.id, node.outcome ?? "completed");
 }
 
 export async function hold(client: PoolClient, id: string, reason: string, nodeId?: string) {

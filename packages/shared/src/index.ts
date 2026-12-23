@@ -3,7 +3,7 @@ import { z } from "zod";
 export const ChannelSchema = z.enum(["discord", "email"]);
 export type Channel = z.infer<typeof ChannelSchema>;
 export const EnrollmentStatusSchema = z.enum([
-  "active", "waiting", "awaiting_reply", "completed", "opted_out", "failed",
+  "active", "waiting", "awaiting_reply", "completed", "stopped", "opted_out", "failed",
 ]);
 export type EnrollmentStatus = z.infer<typeof EnrollmentStatusSchema>;
 
@@ -59,6 +59,7 @@ const nodeSchema = z.strictObject({
   template: text.optional(),
   waitSeconds: seconds.optional(),
   timeoutSeconds: seconds.optional(),
+  outcome: z.enum(["completed", "stopped", "failed"]).optional(),
 });
 
 export const WorkflowDefinitionSchema = z.strictObject({
@@ -73,6 +74,33 @@ export const WorkflowDefinitionSchema = z.strictObject({
 });
 
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
+export const discordIdError = "Enter a valid numeric Discord user ID (positive, up to 64 bits).";
+export function isDiscordId(value: string | null | undefined): boolean {
+  const id = value?.trim() ?? "";
+  return /^[1-9]\d{0,19}$/.test(id) && BigInt(id) <= 2n ** 64n - 1n;
+}
+
+// Follow unconditional delays and explicit delivery-failure routes, never a speculative reply.
+export function requiresDiscord(graph: WorkflowDefinition, contact: { discord_id: string | null; email: string | null }) {
+  if (isDiscordId(contact.discord_id)) return false;
+  const visited = new Set<string>();
+  let id: string | undefined = graph.startNodeId;
+  let needsDiscord = false;
+  while (id && !visited.has(id)) {
+    visited.add(id);
+    const node = graph.nodes.find(n => n.id === id);
+    if (!node || (node.type !== "wait" && node.type !== "send")) break;
+    if (node.type === "send") {
+      if ((node.channel === "email" || node.fallbackChannel === "email") &&
+          z.email().safeParse(contact.email).success) return false;
+      if (node.channel === "discord" || node.fallbackChannel === "discord") needsDiscord = true;
+    }
+    const trigger = node.type === "wait" ? "next" : "on_failure";
+    id = graph.edges.find(e => e.from === id && e.trigger === trigger)?.to;
+  }
+  return needsDiscord;
+}
+
 type Edge = WorkflowDefinition["edges"][number];
 export type WorkflowError = { nodeId?: string; edgeId?: string; reason: string };
 
@@ -121,6 +149,7 @@ export function validateWorkflowGraph(workflow: WorkflowDefinition): WorkflowErr
       triggers.add(edge.trigger);
     }
     const report = (reason: string) => errors.push({ nodeId: node.id, reason });
+    if (node.outcome && node.type !== "end") report("Only end steps can specify an outcome.");
     if (node.type === "send" || node.type === "wait") {
       if (!triggers.has("next")) report("Choose the next step.");
     }

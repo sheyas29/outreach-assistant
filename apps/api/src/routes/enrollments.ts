@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { ContinuationSchema, EnrollmentStatusSchema, WorkflowDefinitionSchema } from "@outreach/shared";
+import { requiresDiscord, ContinuationSchema, EnrollmentStatusSchema, WorkflowDefinitionSchema } from "@outreach/shared";
 import { pool } from "../db/pool.ts";
 import { transaction } from "../db/transaction.ts";
 import { stop } from "../engine/state.ts";
@@ -21,6 +21,14 @@ enrollments.post("/campaigns/:id/enrollments", async (request, response) => {
     if (!campaign.rowCount) return;
     const graph = WorkflowDefinitionSchema.parse(campaign.rows[0].workflow_json);
     checkGraph(graph);
+    const contacts = await client.query(
+      `SELECT discord_id, email FROM streamers s WHERE s.id = ANY($1::uuid[])
+       AND NOT EXISTS (SELECT 1 FROM enrollments WHERE campaign_id = $2 AND streamer_id = s.id)
+       ORDER BY s.id FOR SHARE`, [ids, id]);
+    if (contacts.rows.some(contact => requiresDiscord(graph, contact))) {
+      throw new z.ZodError([{ code: "custom", path: ["streamerIds"],
+        message: "A valid Discord user ID is required when no usable email route exists." }]);
+    }
     const result = await client.query(
       `INSERT INTO enrollments (campaign_id, streamer_id, current_node_id, status, next_action_at, context_json)
        SELECT $1, target, $3, 'active', now(),

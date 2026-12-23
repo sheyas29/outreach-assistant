@@ -1,3 +1,4 @@
+import { isDiscordId } from "@outreach/shared";
 import { Client, Events, GatewayIntentBits, Partials, type Message } from "discord.js";
 import type { Ingest } from "../engine/inbound.ts";
 import { discordDebounce } from "./discordDebounce.ts";
@@ -70,7 +71,7 @@ export class DiscordChannelAdapter implements ChannelAdapter {
     const id = recipient.trim();
     if (!id) return { ok: false, code: "MISSING_CONTACT", retryable: false, message: "Missing Discord ID." };
     const invalid = { ok: false, code: "INVALID_RECIPIENT", retryable: false, message: "Invalid Discord ID." } as const;
-    if (!/^[1-9]\d{0,19}$/.test(id) || BigInt(id) > 2n ** 64n - 1n) return invalid;
+    if (!isDiscordId(id)) return invalid;
     if (this.client.isReady?.() === false) {
       return { ok: false, code: "NETWORK_ERROR", retryable: true, message: "Discord gateway is not ready." };
     }

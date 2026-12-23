@@ -36,12 +36,14 @@ import {
 } from "./ui";
 import { JourneyMicroStepper, JourneyTrack, useJourneyEvents } from "./JourneyTrack";
 import { buildRunJourney } from "./lib/journey";
+import { isDiscordId } from "@outreach/shared";
 import { eventName, explanation } from "./lib/activity";
 
 const metrics = [
   ["Active / waiting", Activity, "active", ["active", "waiting"]],
   ["Awaiting reply", MessageCircle, "awaiting_reply", ["awaiting_reply"]],
   ["Goal completed", CheckCircle2, "completed", ["completed"]],
+  ["Stopped", CircleAlert, "stopped", ["stopped"]],
   ["Opted out", UserMinus, "opted_out", ["opted_out"]],
   ["Failed", CircleAlert, "failed", ["failed"]],
 ] as const;
@@ -283,7 +285,7 @@ export function Inspector({ id, close }: { id: string; close: () => void }) {
     });
   }
   const locked =
-    action.pending || e?.status === "completed" || e?.status === "opted_out" || e?.status === "failed";
+    action.pending || e?.status === "stopped" || e?.status === "completed" || e?.status === "opted_out" || e?.status === "failed";
   function stop(reason: "completed" | "opted_out") {
     void action.run(async () => {
       setStopped(await api.stop(id, reason));
@@ -346,7 +348,7 @@ export function Inspector({ id, close }: { id: string; close: () => void }) {
             <div className="mr-auto min-w-0">
               <h2>{data.streamer.name}</h2>
               <p>{data.streamer.email || "No email"}</p>
-              <p>{data.streamer.discord_id ? "Discord available" : "No Discord account"}</p>
+              <p>{isDiscordId(data.streamer.discord_id) ? "Discord available" : data.streamer.discord_id ? "Invalid Discord ID" : "No Discord account"}</p>
             </div>
             {journey?.state === "review" ? (
               <span className="pill waiting">Paused for review</span>
@@ -365,7 +367,7 @@ export function Inspector({ id, close }: { id: string; close: () => void }) {
                     move={move}
                     disabled={locked}
                     submit={approve}
-                    channel={inbound?.channel ?? (data.streamer.discord_id ? "discord" : "email")}
+                    channel={inbound?.channel ?? (isDiscordId(data.streamer.discord_id) ? "discord" : "email")}
                   >
                     {alternatives}
                   </NextMoveCard>

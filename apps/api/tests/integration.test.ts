@@ -133,7 +133,7 @@ it("validates streamer, campaign and enrollment requests, handles duplicates and
   const sky = await api("/streamers", "POST", person, 201);
   expect(sky.email).toBe("sky@example.org");
   await api("/streamers", "POST", person, 409);
-  const other = await api("/streamers", "POST", { name: "Bee" }, 201);
+  const other = await api("/streamers", "POST", { name: "Bee", discord_id: "456" }, 201);
   await api("/streamers/" + other.id, "PATCH", { discord_id: "123" }, 409);
   await api("/streamers/" + other.id, "PATCH", { email: " B@example.org " });
   expect((await api("/streamers/" + other.id)).email).toBe("b@example.org");
@@ -327,6 +327,65 @@ it("fails explicitly without configured runtime adapters", async () => {
   expect(result.activity_logs).toContainEqual(expect.objectContaining({
     details: expect.objectContaining({ code: "CHANNEL_UNCONFIGURED" }),
   }));
+});
+
+it.each(["timeout", "on_failure"] as const)("stops without goal completion on %s", async trigger => {
+  const graph = structuredClone(workflow);
+  graph.nodes.push({ id: "stop", type: "end", outcome: "stopped" });
+  if (trigger === "timeout") {
+    graph.nodes = graph.nodes.filter(n => n.id !== "follow");
+    graph.edges = graph.edges.filter(e => e.from !== "follow");
+    graph.edges.find(e => e.trigger === "timeout")!.to = "stop";
+  } else {
+    graph.edges.push({ id: "failure", from: "dm", to: "stop", trigger });
+    send = async () => closed;
+  }
+  const id = await enroll(undefined, graph);
+  await tick();
+  if (trigger === "timeout") {
+    await due(id);
+    await tick();
+    await due(id);
+    await tick();
+  }
+  const result = await detail(id);
+  expect(result.enrollment).toMatchObject({ current_node_id: "stop", status: "stopped", next_action_at: null });
+  expect(result.activity_logs).toContainEqual(expect.objectContaining({ event_type: "stopped" }));
+  expect(result.activity_logs).not.toContainEqual(expect.objectContaining({ event_type: "completed" }));
+});
+
+it("honors an explicitly completing failure exit", async () => {
+  const graph = structuredClone(workflow);
+  graph.nodes.find(n => n.id === "done")!.outcome = "completed";
+  graph.edges.push({ id: "failure", from: "dm", to: "done", trigger: "on_failure" });
+  const id = await enroll(undefined, graph);
+  send = async () => closed;
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("completed");
+});
+
+it("rejects malformed Discord writes and unreachable batches while keeping legacy records readable", async () => {
+  const discord_id = "not-a-discord-id-2";
+  const bad = await api("/streamers", "POST", { name: "Example", discord_id }, 400);
+  expect(bad.errors[0].message).toMatch(/Discord/);
+  const good = await api("/streamers", "POST", person, 201);
+  const patch = await api("/streamers/" + good.id, "PATCH", { discord_id }, 400);
+  expect(patch.errors[0].message).toMatch(/Discord/);
+  const { rows: [legacy] } = await pool.query(
+    "INSERT INTO streamers(name, discord_id) VALUES ('Legacy', $1) RETURNING id", [discord_id]);
+  expect((await api("/streamers/" + legacy.id)).discord_id).toBe(discord_id);
+  const created = await api("/campaigns", "POST", campaign, 201);
+  const path = "/campaigns/" + created.id + "/enrollments";
+  const rejected = await api(path, "POST", { streamerIds: [good.id, legacy.id] }, 400);
+  expect(rejected.errors[0].message).toMatch(/Discord/);
+  expect(await api("/enrollments")).toHaveLength(0);
+  await api("/streamers/" + legacy.id, "PATCH", { email: "legacy@example.invalid" });
+  await api(path, "POST", { streamerId: legacy.id }, 201);
+  const graph = structuredClone(workflow);
+  delete graph.nodes[0]!.fallbackChannel;
+  graph.edges.push({ id: "failure", from: "dm", to: "done", trigger: "on_failure" });
+  const discordOnly = await api("/campaigns", "POST", { ...campaign, workflow_json: graph }, 201);
+  await api("/campaigns/" + discordOnly.id + "/enrollments", "POST", { streamerId: legacy.id }, 400);
 });
 
 it("uses on_failure when no fallback channel exists", async () => {

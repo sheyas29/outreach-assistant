@@ -1,12 +1,12 @@
 import { Router, type Response } from "express";
 import { z } from "zod";
-import { WorkflowDefinitionSchema, validateWorkflowGraph, type WorkflowError, type WorkflowDefinition } from "@outreach/shared";
+import { discordIdError, isDiscordId, WorkflowDefinitionSchema, validateWorkflowGraph, type WorkflowError, type WorkflowDefinition } from "@outreach/shared";
 import { pool } from "../db/pool.ts";
 
 const text = z.string().trim().min(1);
 const streamer = z.strictObject({
   name: text,
-  discord_id: text.nullable().optional(),
+  discord_id: text.refine(isDiscordId, discordIdError).nullable().optional(),
   email: text.toLowerCase().pipe(z.email()).nullable().optional(),
   contact_preferences: z.record(z.string(), z.json()).optional(),
 });

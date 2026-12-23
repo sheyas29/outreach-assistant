@@ -9,6 +9,7 @@ export const statuses = {
   waiting: "Waiting",
   awaiting_reply: "Awaiting reply",
   completed: "Goal completed",
+  stopped: "Stopped without completing the goal",
   opted_out: "Opted out",
   failed: "Failed",
 };

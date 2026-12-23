@@ -49,6 +49,72 @@ describe("workflow generation", () => {
     edges: [{ ...workflow.edges[1], trigger: "next" }],
   };
 
+  it.each([false, true])("respects non-goal exits and step-specific backups (repair %s)", async repair => {
+    const prompt = "Email invite with Discord fallback on delivery failure, wait 3 days, one Discord reminder, " +
+      "wait 2 days. Human review on any reply. Stop without completing on timeout/failure. " +
+      "Goal completes only when the call is booked.";
+    const draft = {
+      ...branch, startNodeId: "invite",
+      nodes: [
+        { id: "invite", type: "send", channel: "email", fallbackChannel: "discord", template: "Invite" },
+        { id: "first", type: "await_reply", timeoutSeconds: 259200 },
+        { id: "remind", type: "send", channel: "discord", fallbackChannel: "email", template: "Reminder" },
+        ...branch.nodes.map(n => n.id === "listen" ? { ...n, timeoutSeconds: 172800 } : n),
+      ],
+      edges: [
+        { id: "send", from: "invite", to: "first", trigger: "next" },
+        { id: "fail", from: "invite", to: "end", trigger: "on_failure" },
+        { id: "review", from: "first", to: "operator", trigger: "reply" },
+        { id: "due", from: "first", to: "remind", trigger: "timeout" },
+        { id: "sent", from: "remind", to: "listen", trigger: "next" },
+        ...branch.edges,
+      ],
+    };
+    const generate = vi.fn().mockResolvedValue(output(draft));
+    if (repair) {
+      generate.mockResolvedValueOnce({ text: "invalid" }).mockResolvedValueOnce(output({
+        ...draft, nodes: draft.nodes.map(n => n.id === "invite" ? { ...n, fallbackChannel: undefined } : n),
+      }));
+    }
+    const result = await generateWorkflowFromPrompt({ prompt }, { generate, model });
+    expect(result.repairAttempted).toBe(repair);
+    const { nodes, edges } = result.workflow;
+    expect(nodes.find(n => n.id === "invite")?.fallbackChannel).toBe("discord");
+    expect(nodes.find(n => n.id === "remind")?.fallbackChannel).toBeUndefined();
+    expect(nodes.find(n => n.id === "end")?.outcome).toBe("stopped");
+    const failure = edges.find(e => e.from === "remind" && e.trigger === "on_failure");
+    expect(nodes.find(n => n.id === failure?.to)?.outcome).toBe("failed");
+    expect(edges.filter(e => e.trigger === "reply").map(e => e.to)).toEqual(["operator", "operator"]);
+  });
+
+  it("preserves a deliberate failure completion alongside a timeout stop", async () => {
+    const generate = vi.fn().mockResolvedValue(output({
+      ...valid, startNodeId: "send",
+      nodes: [{ id: "send", type: "send", channel: "discord", template: "Hi" }, ...valid.nodes],
+      edges: [
+        { id: "sent", from: "send", to: "listen", trigger: "next" },
+        { id: "failed", from: "send", to: "end", trigger: "on_failure" },
+        ...valid.edges,
+      ],
+    }));
+    const prompt = "Stop without completing on timeout. Complete the goal on delivery failure.";
+    const { workflow: graph } = await generateWorkflowFromPrompt({ prompt }, { generate, model });
+    expect(graph.edges.find(e => e.trigger === "on_failure")?.to).toBe("end");
+    expect(graph.nodes.find(n => n.id === "end")?.outcome).toBeUndefined();
+    expect(graph.edges.find(e => e.trigger === "timeout")?.to).not.toBe("end");
+  });
+
+  it("splits a shared end only for the requested non-goal timeout", async () => {
+    const generate = vi.fn().mockResolvedValue(output(valid));
+    const { workflow: graph } = await generateWorkflowFromPrompt(
+      { prompt: "Stop without completing on timeout. Complete on reply." }, { generate, model });
+    expect(graph.edges[0]?.to).toBe("end");
+    expect(graph.nodes.find(n => n.id === graph.edges[1]?.to)?.outcome).toBe("stopped");
+    expect(graph.nodes.find(n => n.id === "end")?.outcome).toBeUndefined();
+    expect((await generateWorkflowFromPrompt({ prompt: "Complete on timeout" }, { generate, model })).workflow)
+      .toEqual(workflow);
+  });
+
   it("keeps a requested review and timeout on the first pass", async () => {
     const generate = vi.fn().mockResolvedValue(output(branch));
     const draft = await generateWorkflowFromPrompt(requested, { generate, model });

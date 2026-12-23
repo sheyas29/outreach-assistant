@@ -29,6 +29,7 @@ import {
   remove,
   route,
   stepName,
+  terminalLabel,
   steps,
   toSeconds,
   units,
@@ -130,7 +131,7 @@ function Message({ node, patch }: { node: Step; patch: (p: Partial<Step>) => voi
               const channel = e.target.value as Channel;
               patch({
                 channel,
-                fallbackChannel: node.fallbackChannel === channel ? node.channel : node.fallbackChannel,
+                fallbackChannel: node.fallbackChannel === channel ? undefined : node.fallbackChannel,
               });
             }}
           >
@@ -397,7 +398,7 @@ function Editor({ source }: { source?: Campaign }) {
                         <span className="symbol active">
                           <Icon />
                         </span>
-                        {index + 1}. {steps[node.type]}
+                        {index + 1}. {node.type === "end" ? terminalLabel(node) : steps[node.type]}
                       </h2>
                       {graph.startNodeId === node.id ? (
                         <span className="pill completed">
@@ -440,7 +441,19 @@ function Editor({ source }: { source?: Campaign }) {
                       />
                     )}
                     {node.type === "review" && <p>Pause outreach until someone reviews the conversation.</p>}
-                    {node.type === "end" && <p>Finish the sequence and mark the goal as completed.</p>}
+                    {node.type === "end" && (
+                      <label>
+                        End outcome
+                        <select
+                          value={node.outcome ?? "completed"}
+                          onChange={(e) => patch({ outcome: e.target.value as Step["outcome"] })}
+                        >
+                          <option value="completed">Mark the goal as completed</option>
+                          <option value="stopped">Stop without completing the goal</option>
+                          <option value="failed">Stop as failed without completing the goal</option>
+                        </select>
+                      </label>
+                    )}
                     {paths[node.type].map((trigger) => {
                       const edge = graph.edges.find((e) => e.from === node.id && e.trigger === trigger);
                       return (

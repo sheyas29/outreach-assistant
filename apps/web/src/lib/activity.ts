@@ -13,6 +13,7 @@ const labels: Record<string, string> = {
   waiting: "Wait started",
   awaiting_reply: "Waiting for a reply",
   completed: "Goal completed",
+  stopped: "Stopped without completing the goal",
   opted_out: "Streamer opted out",
   review_required: "Review required",
   continuation_added: "Operator continued outreach",

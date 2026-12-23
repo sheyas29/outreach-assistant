@@ -69,6 +69,7 @@ const workflowSchema: Schema = {
       type: Type.OBJECT, required: ["id", "type"],
       properties: {
         id: string, type: choice("send", "wait", "await_reply", "review", "end"),
+        outcome: choice("completed", "stopped", "failed"),
         channel, fallbackChannel: channel, template: string, waitSeconds: integer, timeoutSeconds: integer,
       },
     } },
@@ -81,10 +82,16 @@ const workflowSchema: Schema = {
 
 const instructions = `Generate one streamer outreach workflow. Return name, goal and graph fields in one flat object.
 Preserve a supplied goal. Use preferred channels and the requested timing. Omit irrelevant optional fields.
-Use unique node and edge IDs, reachable nodes, no loops, and finish every path at end (completed)
+Use unique node and edge IDs, reachable nodes, no loops, and finish every path at end (terminal outcome)
 or review (paused for a human), both with no exits.
+Only end nodes have outcome: completed marks the goal met (default), stopped ends without meeting it,
+failed records failure without meeting it. Use separate ends for different outcomes. Respect explicit non-goal
+stops on timeout or failure. If only a booking completes the goal, use stopped for no reply and failed
+for exhausted delivery. Preserve deliberate completion paths. Apply these rules during repair too.
 A send requires channel, template (may use {{name}} and {{goal}}), next and either a different fallbackChannel
-or an on_failure edge. A wait needs positive integer waitSeconds and next. An await_reply needs positive integer
+or an on_failure edge. Use fallbackChannel ONLY when explicitly requested for that send. Never mirror
+an initial backup onto a reminder. Otherwise route on_failure to a failed end unless directed elsewhere.
+A wait needs positive integer waitSeconds and next. An await_reply needs positive integer
 timeoutSeconds and both reply and timeout edges. Use exactly one edge per required outcome.
 For "if they reply", questions, objections, no response, or handoff, use await_reply instead of wait.
 Example: send --next--> await_reply --reply--> review, --timeout--> reminder send --next--> end.
@@ -181,6 +188,76 @@ function restoreReview(original: WorkflowDefinition) {
   if (!validateWorkflowGraph(graph).length) return graph;
 }
 
+// Apply the same intent checks to first-pass, repaired and locally recovered drafts.
+function enforceIntent(graph: WorkflowDefinition, prompt: string) {
+  const text = prompt.toLowerCase().replaceAll("*", "");
+  const bookingOnly = /\b(?:goal (?:is )?(?:met|complete\w*)|complet\w*(?: the goal)?) only (?:when|if|once|after)\b[^.]*\bbook\w*/.test(text)
+    || /\bonly (?:when |if )?(?:the )?(?:call is )?booked\b/.test(text);
+  // Scope stop language to its clause: a fallback on failure is not itself a request to stop.
+  const stops = text.split(/[.;\n]|,\s*(?:then|but|complete|mark)\b/).filter(clause =>
+    /\b(?:stop|end|finish)\s+without\s+(?:complet|mark|meet)|\bnon[- ]goal stop/.test(clause));
+  const failure = /\b(?:failures?|fails?|failed|undeliverable)\b/;
+  const timeout = /\b(?:time[ -]?outs?|no (?:reply|response)|unanswered|silence)\b/;
+  const stopTimeout = bookingOnly || stops.some(c => timeout.test(c) || !failure.test(c));
+  const stopFailure = bookingOnly || stops.some(c => failure.test(c));
+  const unique = (base: string) => {
+    let id = base;
+    while (graph.nodes.some(n => n.id === id) || graph.edges.some(e => e.id === id)) id += "_";
+    return id;
+  };
+  function terminal(outcome: "stopped" | "failed") {
+    const existing = graph.nodes.find(n => n.type === "end" && n.outcome === outcome);
+    if (existing) return existing.id;
+    const id = unique(outcome);
+    graph.nodes.push({ id, type: "end", outcome });
+    return id;
+  }
+
+  // A backup is directional. One mention doesn't authorize reversing it on the next send.
+  const backups = new Map<string, Set<"opening" | "later">>();
+  const namedBackup = /\b(email|discord)\s+(?:as\s+(?:a\s+)?|is\s+)?(?:backup|fall[ -]?back)\b/g;
+  const backupTo = /\b(?:backup|fall[ -]?back)\s+(?:to\s+|via\s+|on\s+)?(email|discord)\b/g;
+  const onFailure = /\b(?:if|when)\s+(?:the )?(?:email|discord|delivery|dms?) (?:fails?|is closed|are closed)[, ]+(?:use|try|send via|switch to) (email|discord)\b/g;
+  for (const pattern of [namedBackup, backupTo, onFailure]) {
+    for (const match of text.matchAll(pattern)) {
+      const before = text.slice(0, match.index);
+      if (/\b(?:no|without|never|do not use) $/.test(before)) continue;
+      const channel = match[1]!;
+      const scopes = backups.get(channel) ?? new Set<"opening" | "later">();
+      scopes.add(/\b(?:remind\w*|follow[ -]?up|second)\b/.test(before) ? "later" : "opening");
+      backups.set(channel, scopes);
+    }
+  }
+  const allSends = /\b(?:each|every|all) (?:send|step|message)s?\b/.test(text);
+  for (const node of graph.nodes.filter(n => n.type === "send")) {
+    const other = node.channel === "email" ? "discord" : "email";
+    const scopes = backups.get(other);
+    const opening = node.id === graph.startNodeId;
+    if (scopes && (allSends || scopes.has(opening ? "opening" : "later"))) {
+      // Restore an explicitly requested opening backup even if repair dropped the field.
+      if (opening) node.fallbackChannel = other;
+      continue;
+    }
+    if (!node.fallbackChannel) continue;
+    delete node.fallbackChannel;
+    if (!graph.edges.some(e => e.from === node.id && e.trigger === "on_failure")) {
+      graph.edges.push({ id: unique("failure"), from: node.id, trigger: "on_failure", to: terminal("failed") });
+    }
+  }
+
+  // Split shared exits instead of changing the outcome of a reply or another successful branch.
+  for (const end of graph.nodes.filter(n => n.type === "end" && (!n.outcome || n.outcome === "completed"))) {
+    const incoming = graph.edges.filter(e => e.to === end.id);
+    const redirected = incoming.filter(e =>
+      (e.trigger === "timeout" && stopTimeout) || (e.trigger === "on_failure" && stopFailure));
+    if (redirected.length && redirected.length === incoming.length) end.outcome = "stopped";
+    else for (const edge of redirected) edge.to = terminal("stopped");
+  }
+  const errors = validateWorkflowGraph(graph);
+  if (errors.length) throw new InvalidGeneration(errors);
+  return graph;
+}
+
 export async function generateWorkflowFromPrompt(input: z.infer<typeof promptSchema>, ai: Gemini) {
   let thinking = true;
   async function generate(contents: string): Promise<{ text: string; model: string }> {
@@ -205,6 +282,7 @@ export async function generateWorkflowFromPrompt(input: z.infer<typeof promptSch
   let contents = JSON.stringify(input);
   const handoff = /\b(questions?|objections?|human|review|hand[ -]?off|ask(?:s)? about)\b/i.test(input.prompt);
   const needsReply = handoff || /\b(repl(?:y|ies|ied)|responds?|response|hear back|answer(?:s)?)\b/i.test(input.prompt);
+  const finalize = (workflow: WorkflowDefinition) => enforceIntent(workflow, [input.prompt, input.goal].join(". "));
   let first: Draft | undefined;
   for (const repairAttempted of [false, true]) {
     const { text: previous, model } = await generate(contents);
@@ -231,7 +309,7 @@ export async function generateWorkflowFromPrompt(input: z.infer<typeof promptSch
     if (missing || (needsReply && !paths.length) || needsReview) {
       errors.push({ reason: "Keep the reply and timeout paths. Route questions to a human review step." });
     }
-    if (draft && !errors.length) return { ...draft, goal: input.goal ?? draft.goal, repairAttempted, model };
+    if (draft && !errors.length) return { ...draft, workflow: finalize(draft.workflow), goal: input.goal ?? draft.goal, repairAttempted, model };
     if (repairAttempted) {
       // Prefer the original graph if only stray, invalid edges caused the first failure.
       if (first && original.length) {
@@ -239,13 +317,13 @@ export async function generateWorkflowFromPrompt(input: z.infer<typeof promptSch
         const invalid = new Set(validateWorkflowGraph(graph).map(e => e.edgeId));
         const cleaned = { ...graph, edges: graph.edges.filter(e => !invalid.has(e.id) || original.includes(e)) };
         if (!validateWorkflowGraph(cleaned).length && (!handoff || hasHandoff(cleaned))) {
-          return { ...first, workflow: cleaned, goal: input.goal ?? first.goal, repairAttempted, model };
+          return { ...first, workflow: finalize(cleaned), goal: input.goal ?? first.goal, repairAttempted, model };
         }
       }
       if (draft && (needsReply || original.length) && (!paths.length || needsReview)) {
         const workflow = restoreReview(draft.workflow);
         if (workflow && preservesBranches(workflow))
-          return { ...draft, workflow, goal: input.goal ?? draft.goal, repairAttempted, model };
+          return { ...draft, workflow: finalize(workflow), goal: input.goal ?? draft.goal, repairAttempted, model };
       }
       throw new InvalidGeneration(errors);
     }

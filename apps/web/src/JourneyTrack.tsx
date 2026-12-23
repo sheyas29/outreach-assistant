@@ -51,6 +51,7 @@ const statusIcons = {
   skipped: SkipForward,
   cancelled: CircleDashed,
   completed: CheckCircle2,
+  stopped: CircleDashed,
   opted_out: UserMinus,
   failed: XCircle,
 };
@@ -64,6 +65,7 @@ const tones: Record<JourneyState, string> = {
   planned: "text-slate-500",
   skipped: "text-slate-500",
   cancelled: "text-slate-500",
+  stopped: "text-slate-700",
   opted_out: "text-slate-700",
   failed: "text-red-700",
 };

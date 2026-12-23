@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { duration, generatedDraft, initial, insert, remove, route, toSeconds, validate } from "./workflow";
+import { stepTitle } from "./journey";
+import { stepName, duration, generatedDraft, initial, insert, remove, route, toSeconds, validate } from "./workflow";
 
 describe("Workflow editor", () => {
   it("fills both editable campaign fields and the graph from a generated response", () => {
@@ -13,6 +14,22 @@ describe("Workflow editor", () => {
     form.goal = "Edited before save";
     expect(response.goal).toBe("Book a call");
   });
+  it.each([
+    [undefined, "Complete goal"],
+    ["completed", "Complete goal"],
+    ["stopped", "Stop without goal"],
+    ["failed", "Stop as failed"],
+  ] as const)("labels %s exits consistently in Studio routes and previews", (outcome, label) => {
+    const node = { id: "exit", type: "end" as const, outcome };
+    expect(stepName(node, 2)).toBe("3. " + label);
+    expect(stepTitle(node)).toBe(label);
+  });
+
+  it("does not add a backup to a new reminder", () => {
+    const graph = insert(initial, "send", "step2", "timeout");
+    expect(graph.nodes.find(n => n.id === "step4")?.fallbackChannel).toBeUndefined();
+  });
+
   it("starts with a valid, editable sequence", () => {
     expect(validate(initial)).toEqual([]);
   });

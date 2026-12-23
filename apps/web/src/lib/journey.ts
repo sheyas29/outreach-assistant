@@ -1,6 +1,6 @@
 import type { Channel, RuntimeStep, WorkflowDefinition as Graph } from "@outreach/shared";
 import type { Activity, Enrollment, Message } from "./api";
-import { duration, type Step } from "./workflow";
+import { duration, terminalLabel, type Step } from "./workflow";
 
 type Edge = Graph["edges"][number];
 type Variables = { name?: string; goal?: string };
@@ -14,6 +14,7 @@ export type JourneyState =
   | "skipped"
   | "cancelled"
   | "completed"
+  | "stopped"
   | "opted_out"
   | "failed";
 export interface JourneyNode {
@@ -47,7 +48,7 @@ export function stepTitle(step: Step) {
     case "review":
       return "Human review";
     case "end":
-      return "Finish";
+      return terminalLabel(step);
   }
 }
 
@@ -197,6 +198,8 @@ function verdict(
             ? "Workflow complete. No more messages are scheduled."
             : "Goal met. Remaining steps were cancelled.",
       };
+    case "stopped":
+      return { summary: "Stopped", headline: "Outreach stopped without completing the goal." };
     case "opted_out":
       return { summary: "Opted out", headline: "Opted out. Outreach has stopped." };
     case "failed":
@@ -247,7 +250,7 @@ export function buildRunJourney(
   let index = path.findIndex((n) => n.id === current);
   const step = path[index];
   const status = run?.status;
-  const stopped = status === "completed" || status === "opted_out" || status === "failed";
+  const stopped = status === "stopped" || status === "completed" || status === "opted_out" || status === "failed";
   const runtimeId = run?.context_json.runtimeStepId;
   const listening = status === "awaiting_reply" && !!runtimeId && !run?.next_action_at;
   const held = !stopped && !listening && run?.next_action_at === null;

@@ -36,6 +36,10 @@ export function duration(seconds: number) {
 export function toSeconds(value: number, unit: Unit) {
   return value * units[unit];
 }
+export function terminalLabel(node: Step) {
+  if (node.outcome === "failed") return "Stop as failed";
+  return node.outcome === "stopped" ? "Stop without goal" : "Complete goal";
+}
 export function stepName(node: Step, index: number) {
   return (
     index +
@@ -45,7 +49,7 @@ export function stepName(node: Step, index: number) {
       ? node.channel === "discord"
         ? "Discord DM"
         : "Email"
-      : steps[node.type])
+      : node.type === "end" ? terminalLabel(node) : steps[node.type])
   );
 }
 export const initial: Graph = {
@@ -83,7 +87,7 @@ export function route(graph: Graph, from: string, trigger: Trigger, to: string):
 export function insert(graph: Graph, type: Step["type"], from?: string, trigger: Trigger = "next"): Graph {
   const id = unique(graph.nodes, "step");
   const node: Step = { id, type };
-  if (type === "send") Object.assign(node, { channel: "discord", fallbackChannel: "email", template: "" });
+  if (type === "send") Object.assign(node, { channel: "discord", template: "" });
   if (type === "wait") node.waitSeconds = 3600;
   if (type === "await_reply") node.timeoutSeconds = 86400;
   const index = from ? graph.nodes.findIndex((n) => n.id === from) + 1 : graph.nodes.length;

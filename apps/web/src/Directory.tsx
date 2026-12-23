@@ -1,3 +1,4 @@
+import { discordIdError, isDiscordId, requiresDiscord } from "@outreach/shared";
 import { useState } from "react";
 import { Link } from "react-router";
 import { UserPlus, Mail, Gamepad2, GitBranch, Pencil, ArrowRight, Users, CheckCircle2 } from "lucide-react";
@@ -144,9 +145,9 @@ export function Streamers() {
             </b>
             <div>
               {s.discord_id}
-              <span className={"pill " + (s.discord_id ? "completed" : "waiting")}>
+              <span className={"pill " + (isDiscordId(s.discord_id) ? "completed" : s.discord_id ? "failed" : "waiting")}>
                 <Gamepad2 />
-                {s.discord_id ? "Discord ready" : "Discord missing"}
+                {isDiscordId(s.discord_id) ? "Discord ready" : s.discord_id ? "Invalid Discord ID" : "Discord missing"}
               </span>
             </div>
             <div>
@@ -200,6 +201,23 @@ export function Streamers() {
     </>
   );
 }
+export function DiscordField({ discord, setDiscord }: { discord: string; setDiscord: (id: string) => void }) {
+  const invalidDiscord = !!discord.trim() && !isDiscordId(discord);
+  return (
+    <label>
+      Discord user ID
+      <input
+        aria-invalid={invalidDiscord}
+        value={discord}
+        onChange={(e) => setDiscord(e.target.value)}
+        placeholder="Numeric user ID"
+        inputMode="numeric"
+      />
+      {invalidDiscord && <span role="alert">{discordIdError}</span>}
+    </label>
+  );
+}
+
 function StreamerForm({
   streamer,
   close,
@@ -213,6 +231,7 @@ function StreamerForm({
   const { pending, error, run } = useAction();
   const [name, setName] = useState(streamer?.name ?? "");
   const [discord, setDiscord] = useState(streamer?.discord_id ?? "");
+  const invalidDiscord = !!discord.trim() && !isDiscordId(discord);
   const [email, setEmail] = useState(streamer?.email ?? "");
   return (
     <Drawer title={streamer ? "Edit streamer" : "Add streamer"} close={close} busy={pending}>
@@ -220,6 +239,7 @@ function StreamerForm({
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
+          if (invalidDiscord) return;
           void run(async () => {
             await api.saveStreamer(
               { name: name.trim(), email: email.trim() || null, discord_id: discord.trim() || null },
@@ -240,15 +260,7 @@ function StreamerForm({
             placeholder="Streamer name"
           />
         </label>
-        <label>
-          Discord user ID
-          <input
-            value={discord}
-            onChange={(e) => setDiscord(e.target.value)}
-            placeholder="Numeric user ID"
-            inputMode="numeric"
-          />
-        </label>
+        <DiscordField discord={discord} setDiscord={setDiscord} />
         <label>
           Email
           <input
@@ -264,7 +276,7 @@ function StreamerForm({
           <button type="button" className="btn" disabled={pending} onClick={close}>
             Cancel
           </button>
-          <button className="btn primary" disabled={pending || !name.trim()}>
+          <button className="btn primary" disabled={pending || invalidDiscord || !name.trim()}>
             {pending ? "Saving…" : "Save streamer"}
           </button>
         </footer>
@@ -273,10 +285,14 @@ function StreamerForm({
   );
 }
 export function Enroll({ choice, close }: { choice: EnrollmentChoice; close: () => void }) {
-  const { campaigns, streamers, refresh } = useWorkspace();
+  const { campaigns, streamers, enrollments, refresh } = useWorkspace();
   const [campaign, setCampaign] = useState(choice.campaign ?? "");
   const [ids, select] = useState<string[]>(choice.streamer ? [choice.streamer] : []);
   const [query, search] = useState("");
+  const graph = campaigns.find((c) => c.id === campaign)?.workflow_json;
+  const blocked = streamers.filter((s) => graph && ids.includes(s.id) &&
+    !enrollments.some((e) => e.campaign_id === campaign && e.streamer_id === s.id) &&
+    requiresDiscord(graph, s));
   const [result, report] = useState<{ added: number; skipped: number }>();
   const { error, run, pending } = useAction();
   const list = streamers.filter((s) => matches(s, query));
@@ -340,6 +356,11 @@ export function Enroll({ choice, close }: { choice: EnrollmentChoice; close: () 
             ))}
             {!list.length && <p>No matches. Try a different name.</p>}
           </div>
+          {blocked.length > 0 && (
+            <p role="alert">
+              A valid Discord user ID is required for {blocked.map((s) => s.name).join(", ")}. No usable email route is configured.
+            </p>
+          )}
           <p>
             Enrollment schedules outreach immediately. Streamers already in this campaign will be skipped.
           </p>
@@ -347,7 +368,7 @@ export function Enroll({ choice, close }: { choice: EnrollmentChoice; close: () 
           <footer>
             <button
               className="btn primary"
-              disabled={pending || !campaign || !ids.length}
+              disabled={pending || !campaign || !ids.length || blocked.length > 0}
               onClick={() =>
                 run(async () => {
                   const response = await api.enroll(campaign, ids);

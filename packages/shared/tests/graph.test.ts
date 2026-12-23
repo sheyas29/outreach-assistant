@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { WorkflowDefinitionSchema, validateWorkflowGraph, type WorkflowDefinition } from "../src/index.js";
+import { isDiscordId, WorkflowDefinitionSchema, validateWorkflowGraph, type WorkflowDefinition } from "../src/index.js";
+
+it("checks Discord IDs as positive decimal uint64 values without losing precision", () => {
+  for (const id of ["123", "123456789012345678", "18446744073709551615"]) expect(isDiscordId(id)).toBe(true);
+  for (const id of ["not-a-discord-id-2", "0", "01", "18446744073709551616", "", null])
+    expect(isDiscordId(id)).toBe(false);
+});
 
 const workflow = WorkflowDefinitionSchema.parse({
   startNodeId: "dm",
