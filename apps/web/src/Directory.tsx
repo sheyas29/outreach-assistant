@@ -4,9 +4,12 @@ import { UserPlus, Mail, Gamepad2, GitBranch, Pencil, ArrowRight, Users, CheckCi
 import { api, type Streamer } from "./lib/api";
 import { useAction, useWorkspace, type EnrollmentChoice } from "./lib/data";
 import { Avatar, Drawer, Empty, ErrorLine, Heading, NewCampaign, SearchBox } from "./ui";
+import { JourneyMicroStepper, useJourneyEvents } from "./JourneyTrack";
 
 export function Campaigns() {
-  const { campaigns, enrollments, enroll, ready } = useWorkspace();
+  const { campaigns, enrollments, enroll, ready, streamers, inspect } = useWorkspace();
+  const { grouped, error } = useJourneyEvents(true);
+  const people = new Map(streamers.map((s) => [s.id, s.name]));
   return (
     <>
       <Heading title="Campaigns" description="Build outreach sequences and track progress toward each goal.">
@@ -22,6 +25,7 @@ export function Campaigns() {
           </Empty>
         </div>
       )}
+      <ErrorLine error={error && "Recent activity unavailable. Some fallback indicators may be missing."} />
       <div className="campaignGrid">
         {campaigns.map((c) => {
           const rows = enrollments.filter((e) => e.campaign_id === c.id);
@@ -61,6 +65,23 @@ export function Campaigns() {
                   <strong>{rows.filter((e) => e.status === "completed").length}</strong> Completed
                 </span>
               </div>
+              {rows.length > 0 && (
+                <details className="campaignJourneys" open={rows.length <= 3}>
+                  <summary>Streamer journeys ({rows.length})</summary>
+                  {rows.map((run) => (
+                    <button
+                      key={run.id}
+                      className="flex w-full items-center justify-between gap-3 py-3 text-left"
+                      onClick={() => inspect(run.id)}
+                    >
+                      <span className="min-w-0 flex-1 text-[var(--ink)]">
+                        {people.get(run.streamer_id) ?? "Unknown streamer"}
+                      </span>
+                      <JourneyMicroStepper run={run} campaign={c} events={grouped.get(run.id)} />
+                    </button>
+                  ))}
+                </details>
+              )}
               <footer>
                 <Link className="btn" to={"/campaigns/" + c.id}>
                   <Pencil />

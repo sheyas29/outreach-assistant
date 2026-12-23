@@ -64,3 +64,9 @@
 
 - **Decision** — When `BREVO_API_KEY` is set, send through Brevo HTTPS on port 443 to bypass cloud SMTP blocks. Otherwise use Gmail SMTP. Set Reply-To to `GMAIL_USER` when available and store Brevo's normalized Message-ID for Gmail IMAP threading.
 - **Tradeoff** — IMAP requires Gmail credentials independently. Only registered senders or references to outbound email enter ingestion. Unrelated unread mail may be checked again on later polls.
+
+## ADR 012 — Human review and enrollment continuations
+
+- **Decision** — Add a review destination with no exits to the campaign editor. Ordinary replies can follow an await_reply edge into review. Explicit opt-out and goal decisions still take priority. Store optional advice on the inbound log, using the same classifier request. Its current retry budget is 20 seconds total with a 10-second cap per attempt.
+- **Execution** — An operator can approve literal reply text, a reminder, or a distinct follow-up message. Only that enrollment gets runtime rows. Keep current_node_id on the static origin and store runtimeStepId in context_json while the operator’s continuation is active. The existing enrollment timer, row lock, outbound intent, lease and retry path drive both kinds of delivery. Lock the enrollment before changing its runtime rows. Compare the latest decision ID before accepting an approval.
+- **Tradeoff** — After a delivery without a timer, awaiting_reply with runtimeStepId and a null next_action_at means an open conversation. A review hold clears runtimeStepId. Both remain eligible for another inbound. The original static schedule never restarts. The provider limitations in ADR 007 still apply.

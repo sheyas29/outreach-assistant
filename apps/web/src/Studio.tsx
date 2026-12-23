@@ -9,6 +9,7 @@ import {
   Flag,
   GitBranch,
   MessageCircle,
+  MessageSquareWarning,
   Plus,
   Save,
   Send,
@@ -21,6 +22,7 @@ import { api, type Campaign } from "./lib/api";
 import { useAction, useWorkspace } from "./lib/data";
 import {
   duration,
+  generatedDraft,
   initial,
   insert,
   paths,
@@ -35,8 +37,16 @@ import {
   type Unit,
 } from "./lib/workflow";
 import { Empty, ErrorLine, Heading, channels } from "./ui";
+import { JourneyTrack } from "./JourneyTrack";
+import { buildRunJourney } from "./lib/journey";
 
-const icons = { send: Send, wait: Clock3, await_reply: MessageCircle, end: Flag };
+const icons = {
+  send: Send,
+  wait: Clock3,
+  await_reply: MessageCircle,
+  review: MessageSquareWarning,
+  end: Flag,
+};
 const pathNames = {
   next: "Next step",
   on_failure: "On delivery failure",
@@ -190,11 +200,13 @@ function AddStep({ add }: { add: (type: Step["type"]) => void }) {
 function Editor({ source }: { source?: Campaign }) {
   const { refresh, notify } = useWorkspace();
   const navigate = useNavigate();
-  const [name, setName] = useState(source?.name ?? "");
-  const [goal, setGoal] = useState(source?.goal ?? "");
+  const [form, setForm] = useState(() => ({
+    name: source?.name ?? "",
+    goal: source?.goal ?? "",
+    workflow_json: source?.workflow_json ?? initial,
+  }));
+  const { name, goal, workflow_json: graph } = form;
   const [prompt, setPrompt] = useState("");
-  const [aiGoal, setAiGoal] = useState(source?.goal ?? "");
-  const [graph, setGraph] = useState(source?.workflow_json ?? initial);
   const [generation, setGeneration] = useState(0);
   const [repair, setRepair] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -221,7 +233,7 @@ function Editor({ source }: { source?: Campaign }) {
   }, [dirty]);
   function update(g: Graph) {
     setDirty(true);
-    setGraph(g);
+    setForm({ ...form, workflow_json: g });
   }
   function draft() {
     if (
@@ -232,10 +244,9 @@ function Editor({ source }: { source?: Campaign }) {
     )
       return;
     void generate.run(async () => {
-      const data = await api.generate(prompt.trim(), aiGoal.trim() || undefined);
-      setName(data.name);
-      setGoal(data.goal);
-      update(data.workflow);
+      const data = await api.generate(prompt.trim(), goal.trim() || undefined);
+      setForm(generatedDraft(data));
+      setDirty(true);
       setGeneration((g) => g + 1);
       setRepair(data.repairAttempted);
     });
@@ -268,7 +279,7 @@ function Editor({ source }: { source?: Campaign }) {
           {save.pending ? "Saving…" : "Save campaign"}
         </button>
       </Heading>
-      <fieldset disabled={busy} className="stack">
+      <fieldset disabled={busy} className="stack min-w-0">
         <ErrorLine error={save.error} />
         <section className="panel generator">
           <h2>
@@ -291,12 +302,9 @@ function Editor({ source }: { source?: Campaign }) {
             ))}
           </div>
           <div className="generateRow">
-            <input
-              value={aiGoal}
-              aria-label="Optional goal for Gemini"
-              placeholder="Goal for Gemini (optional)"
-              onChange={(e) => setAiGoal(e.target.value)}
-            />
+            <span className="mr-auto">
+              Set a goal below to guide Gemini, or leave it blank for a suggestion.
+            </span>
             <button className="btn dark" disabled={!prompt.trim()} onClick={draft}>
               <WandSparkles />
               {generate.pending ? "Generating…" : "Generate workflow"}
@@ -317,7 +325,7 @@ function Editor({ source }: { source?: Campaign }) {
               placeholder="e.g. Creator partnerships"
               value={name}
               onChange={(e) => {
-                setName(e.target.value);
+                setForm({ ...form, name: e.target.value });
                 setDirty(true);
               }}
             />
@@ -328,12 +336,20 @@ function Editor({ source }: { source?: Campaign }) {
               placeholder="e.g. Book an intro call"
               value={goal}
               onChange={(e) => {
-                setGoal(e.target.value);
+                setForm({ ...form, goal: e.target.value });
                 setDirty(true);
               }}
             />
           </label>
         </div>
+        <JourneyTrack
+          key={generation}
+          mode="preview"
+          journey={buildRunJourney(graph, undefined, [], [], { goal })}
+          onSelect={(id) =>
+            document.getElementById("step-" + graph.nodes.findIndex((n) => n.id === id))?.scrollIntoView()
+          }
+        />
         <div className="studio">
           <div className="outlinePanel panel">
             <h2>
@@ -420,6 +436,7 @@ function Editor({ source }: { source?: Campaign }) {
                         set={(value) => patch({ timeoutSeconds: value })}
                       />
                     )}
+                    {node.type === "review" && <p>Pause outreach until someone reviews the conversation.</p>}
                     {node.type === "end" && <p>Finish the sequence and mark the goal as completed.</p>}
                     {paths[node.type].map((trigger) => {
                       const edge = graph.edges.find((e) => e.from === node.id && e.trigger === trigger);
@@ -465,10 +482,6 @@ function Editor({ source }: { source?: Campaign }) {
                 </div>
               );
             })}
-            <details>
-              <summary>Inspect raw JSON</summary>
-              <pre>{JSON.stringify(graph, null, 2)}</pre>
-            </details>
             <ErrorLine error={save.error} />
             <footer>
               <button className="btn primary" disabled={!valid} onClick={submit}>

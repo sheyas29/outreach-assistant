@@ -9,9 +9,51 @@ export type EnrollmentStatus = z.infer<typeof EnrollmentStatusSchema>;
 
 const text = z.string().trim().min(1);
 const seconds = z.number().int().positive();
+const delay = seconds.max(30 * 86400);
+export const NextMoveSchema = z.strictObject({
+  recommendedAction: z.enum(["send_reply_and_wait", "snooze_recheck", "verify_goal_met", "confirm_opt_out", "manual_handoff"]),
+  summaryLine: text.max(240).regex(/^[^\r\n]+$/),
+  suggestedReplyDraft: text.max(1000).nullable(),
+  suggestedDelaySeconds: delay.nullable(),
+  needsManualInfo: z.boolean(),
+  missingInfoHint: text.max(160).nullish(),
+});
+export type NextMove = z.infer<typeof NextMoveSchema>;
+
+const approvedMessage = z.strictObject({
+  channel: ChannelSchema,
+  fallbackChannel: ChannelSchema.optional(),
+  body: text.max(2000),
+}).refine(m => m.channel !== m.fallbackChannel, "Choose a different backup channel.");
+
+export const ContinuationSchema = z.strictObject({
+  expectedEventId: z.uuid().nullable(),
+  reply: approvedMessage.optional(),
+  recheck: z.discriminatedUnion("mode", [
+    z.strictObject({ mode: z.literal("review_reminder"), delaySeconds: delay }),
+    z.strictObject({ mode: z.literal("send_followup"), delaySeconds: delay, message: approvedMessage }),
+  ]).optional(),
+}).refine(data => data.reply || data.recheck, "Write a reply or schedule a check-in.");
+export type Continuation = z.infer<typeof ContinuationSchema>;
+export interface RuntimeStep {
+  id: string;
+  type: "human_reply" | "wait_recheck";
+  origin_step_id: string;
+  source: "operator_continue";
+  status: "scheduled" | "executing" | "completed" | "cancelled" | "failed";
+  mode: "review_reminder" | "send_followup" | null;
+  channel: Channel | null;
+  fallback_channel: Channel | null;
+  body: string | null;
+  delay_seconds: number;
+  scheduled_at: string;
+  executed_at: string | null;
+  cancelled_reason: string | null;
+}
+
 const nodeSchema = z.strictObject({
   id: text,
-  type: z.enum(["send", "wait", "await_reply", "end"]),
+  type: z.enum(["send", "wait", "await_reply", "review", "end"]),
   channel: ChannelSchema.optional(),
   fallbackChannel: ChannelSchema.optional(),
   template: text.optional(),
@@ -38,6 +80,7 @@ const allowed: Record<z.infer<typeof nodeSchema>["type"], Edge["trigger"][]> = {
   send: ["next", "on_failure"],
   wait: ["next"],
   await_reply: ["reply", "timeout"],
+  review: [],
   end: [],
 };
 
@@ -113,8 +156,8 @@ export function validateWorkflowGraph(workflow: WorkflowDefinition): WorkflowErr
   }
 
   if (outgoing.has(startNodeId)) visit(startNodeId);
-  if (!nodes.some(node => node.type === "end" && colors.has(node.id))) {
-    errors.push({ nodeId: startNodeId, reason: "Connect the workflow to an end step." });
+  if (!nodes.some(node => (node.type === "end" || node.type === "review") && colors.has(node.id))) {
+    errors.push({ nodeId: startNodeId, reason: "Connect the workflow to an end step or human review." });
   }
   for (const { id } of nodes) {
     if (!colors.has(id)) errors.push({ nodeId: id, reason: "This step cannot be reached from the start." });

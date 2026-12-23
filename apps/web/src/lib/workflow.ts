@@ -6,11 +6,21 @@ import {
 } from "@outreach/shared";
 export type Step = Graph["nodes"][number];
 export type Trigger = Graph["edges"][number]["trigger"];
-export const steps = { send: "Send message", wait: "Wait", await_reply: "Await reply", end: "End workflow" };
+export const steps = {
+  send: "Send message",
+  wait: "Wait",
+  await_reply: "Await reply",
+  review: "Human review",
+  end: "End workflow",
+};
+export function generatedDraft({ name, goal, workflow }: { name: string; goal: string; workflow: Graph }) {
+  return { name, goal, workflow_json: workflow };
+}
 export const paths: Record<Step["type"], Trigger[]> = {
   send: ["next", "on_failure"],
   wait: ["next"],
   await_reply: ["reply", "timeout"],
+  review: [],
   end: [],
 };
 export const units = { days: 86400, hours: 3600, minutes: 60, seconds: 1 };

@@ -10,7 +10,8 @@ export interface Enrollment {
   current_node_id: string;
   status: EnrollmentStatus;
   retry_count: number;
-  context_json: Record<string, unknown> & { retryChannel?: Channel };
+  context_json: Record<string, unknown> & { retryChannel?: Channel; runtimeStepId?: string };
+  next_action_at: Date | null;
   workflow: WorkflowDefinition;
   name: string;
   goal: string;
@@ -24,7 +25,7 @@ export const superseded = `e.last_inbound_at IS NOT NULL AND
    e.last_inbound_at >= (e.context_json->>'scheduledAt')::timestamptz)`;
 
 export const enrollmentQuery = `
-  SELECT e.id, e.current_node_id, e.status, e.retry_count, e.context_json,
+  SELECT e.id, e.current_node_id, e.status, e.retry_count, e.context_json, e.next_action_at,
          COALESCE(e.context_json->'workflow', c.workflow_json) AS workflow,
          s.name, c.goal, s.discord_id, s.email, (${superseded}) AS superseded
     FROM enrollments e
@@ -42,27 +43,38 @@ export async function log(client: PoolClient, enrollmentId: string | null, event
      VALUES ($1, $2, $3, $4, clock_timestamp())`, [enrollmentId, event, details, messageId]);
 }
 
+// All writers take the enrollment lock first, including the scheduler and inbound ingestion.
+export async function cancelRuntime(client: PoolClient, id: string, reason: string) {
+  const { rows } = await client.query<{ id: string }>(
+    `UPDATE enrollment_runtime_steps SET status = 'cancelled', cancelled_reason = $2
+     WHERE enrollment_id = $1 AND status IN ('scheduled', 'executing') RETURNING id`, [id, reason]);
+  for (const step of rows) await log(client, id, "continuation_cancelled", { nodeId: step.id, reason });
+}
+
 export async function stop(client: PoolClient, id: string, reason: StopReason, note?: string) {
   const result = await client.query(
     `UPDATE enrollments SET status = $2, next_action_at = NULL,
-       context_json = context_json - 'lease' - 'retryChannel'
+       context_json = context_json - 'lease' - 'retryChannel' - 'runtimeStepId'
      WHERE id = $1 AND status IN ('active', 'waiting', 'awaiting_reply') RETURNING *`,
     [id, reason]);
-  if (result.rowCount) await log(client, id, reason, { note });
+  if (result.rowCount) {
+    await cancelRuntime(client, id, reason);
+    await log(client, id, reason, { note });
+  }
   return result.rows[0];
 }
 
 export async function schedule(client: PoolClient, id: string, nodeId: string,
   status: "active" | "waiting" | "awaiting_reply" = "active", delayMs = 0,
-  retry?: { channel: Channel; count: number }) {
+  retry?: { channel: Channel; count: number }, runtimeStepId?: string) {
   await client.query(
     `UPDATE enrollments SET current_node_id = $2, status = $3,
        next_action_at = scheduled.at + $4 * interval '1 millisecond',
        retry_count = $5,
-       context_json = (context_json - 'lease' - 'retryChannel') ||
+       context_json = (context_json - 'lease' - 'retryChannel' - 'runtimeStepId') ||
          jsonb_build_object('scheduledAt', scheduled.at) || $6::jsonb
      FROM (SELECT clock_timestamp() AS at) scheduled WHERE id = $1`,
-    [id, nodeId, status, delayMs, retry?.count ?? 0, { retryChannel: retry?.channel }]);
+    [id, nodeId, status, delayMs, retry?.count ?? 0, { retryChannel: retry?.channel, runtimeStepId }]);
 }
 
 export async function advance(client: PoolClient, row: Enrollment, trigger: Trigger) {
@@ -89,10 +101,13 @@ export async function enter(client: PoolClient, row: Enrollment, nodeId: string)
     return;
   }
   await schedule(client, row.id, nodeId);
+  if (node.type === "review") await hold(client, row.id, "This step requires human review.", nodeId);
   if (node.type === "end") await stop(client, row.id, "completed");
 }
 
-export async function hold(client: PoolClient, id: string, reason: string) {
-  await client.query("UPDATE enrollments SET next_action_at = NULL WHERE id = $1", [id]);
-  await log(client, id, "review_required", { reason });
+export async function hold(client: PoolClient, id: string, reason: string, nodeId?: string) {
+  await client.query(
+    `UPDATE enrollments SET next_action_at = NULL, retry_count = 0,
+       context_json = context_json - 'lease' - 'retryChannel' - 'runtimeStepId' WHERE id = $1`, [id]);
+  await log(client, id, "review_required", { reason, nodeId });
 }

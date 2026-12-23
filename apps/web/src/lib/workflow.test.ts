@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { duration, initial, insert, remove, route, toSeconds, validate } from "./workflow";
+import { duration, generatedDraft, initial, insert, remove, route, toSeconds, validate } from "./workflow";
 
 describe("Workflow editor", () => {
+  it("fills both editable campaign fields and the graph from a generated response", () => {
+    const response = { name: "Launch", goal: "Book a call", workflow: initial, repairAttempted: true };
+    const form = generatedDraft(response);
+    expect(form).toEqual({ name: "Launch", goal: "Book a call", workflow_json: initial });
+    form.goal = "Edited before save";
+    expect(response.goal).toBe("Book a call");
+  });
   it("starts with a valid, editable sequence", () => {
     expect(validate(initial)).toEqual([]);
   });

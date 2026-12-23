@@ -179,8 +179,7 @@ footer,
 .selection label,
 .warning,
 .toast,
-.bubble > div,
-dt,
+.bubble > span:first-child,
 .metrics {
   display: flex;
   align-items: center;
@@ -468,7 +467,7 @@ main {
   font-weight: 570;
 }
 .row.monitor {
-  grid-template-columns: 1.2fr 1.25fr minmax(126px, 1fr) 1fr 0.85fr 16px;
+  grid-template-columns: 1.2fr 1.25fr minmax(224px, 1.7fr) 0.7fr 16px;
 }
 .row.monitor > svg {
   color: #928e86;
@@ -722,30 +721,12 @@ dialog::backdrop,
 .selection input {
   margin: 0;
 }
-.goal {
-  background: #faf8f4;
-  padding: 18px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+dialog:has(.goal) {
+  width: min(810px, 100%);
+  scroll-padding-top: 90px;
 }
-dl {
-  display: grid;
-  grid-template-columns: 1.5fr 1fr 0.65fr;
-  gap: 9px;
-  margin-top: 18px;
-  font-size: 13px;
-}
-dt {
-  color: var(--muted);
-  gap: 5px;
-  font-size: 12px;
-}
-dt svg.lucide {
-  width: 14px;
-}
-dd {
-  font-weight: 550;
-  margin-top: 4px;
+.goal .journey {
+  margin-top: 16px;
 }
 .bubble {
   padding: 13px 15px;
@@ -759,16 +740,28 @@ dd {
   background: #fff1e7;
   border-radius: 12px 12px 2px;
 }
-.bubble > div {
+.bubble > span:first-child {
   gap: 7px;
   font-weight: 540;
   font-size: 12px;
   flex-wrap: wrap;
 }
-.bubble p {
-  color: var(--ink);
-  margin: 7px 0;
-  white-space: pre-wrap;
+.bubble:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.drawer button.logItem {
+  padding-inline: 10px;
+  border-radius: 8px;
+}
+.drawer button.logItem:hover,
+.drawer button.logItem[aria-pressed="true"] {
+  background: var(--color-teal-50);
+}
+.bubble:not(:disabled):hover,
+.bubble[aria-pressed="true"],
+.drawer button.logItem[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--color-teal-600);
 }
 .logItem {
   display: grid;
@@ -945,6 +938,139 @@ pre {
   padding: 14px;
   background: white;
 }
+.generator .pill {
+  white-space: normal;
+}
+.journey {
+  font-size: 13px;
+}
+.nextMove .backupChoice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+}
+.nextMove input[type="checkbox"] {
+  margin: 0;
+}
+.nextMove .chips strong {
+  flex-basis: 100%;
+}
+.nextMove .chips button[aria-pressed="true"] {
+  background: var(--color-teal-50);
+  border-color: var(--color-teal-600);
+  color: var(--color-teal-800);
+}
+.nextMove .btn {
+  white-space: normal;
+}
+.nextMove textarea {
+  resize: vertical;
+}
+.journeyVerdict {
+  padding: 14px 18px;
+  background: #faf9f7;
+  color: var(--ink);
+  border-radius: 14px 14px 0 0;
+  border-bottom: 1px solid var(--line);
+}
+.journeyVerdict[data-state="countdown"],
+.journeyVerdict[data-state="active"],
+.journeyStep[data-state="countdown"] .journeyCard,
+.journeyStep[data-state="active"] .journeyCard {
+  color: var(--color-teal-800);
+  background: var(--color-teal-50);
+  border-color: var(--color-teal-200);
+}
+.journeyVerdict[data-state="review"],
+.journeyStep[data-state="review"] .journeyCard {
+  color: #884e03;
+  background: #fff7e8;
+  border-color: #f5d696;
+}
+.journeyVerdict[data-state="completed"],
+.journeyStep:is([data-state="completed"], [data-state="done"]) .journeyCard {
+  color: #187651;
+  background: #edf9f3;
+  border-color: #bcead3;
+}
+.journeyVerdict[data-state="failed"],
+.journeyStep[data-state="failed"] .journeyCard {
+  background: #ffeded;
+  color: #bd3937;
+  border-color: #fac9c9;
+}
+.journeyStep {
+  width: 146px;
+  text-align: left;
+  border-radius: 11px;
+}
+.journeyCard {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+  min-height: 88px;
+  padding: 10px 11px;
+  color: var(--ink);
+  background: #fff;
+  border-radius: inherit;
+  border: 1px solid var(--line);
+  transition: box-shadow 150ms;
+}
+.journeyStep:is([data-state="skipped"], [data-state="cancelled"]) .journeyCard {
+  color: var(--color-slate-500);
+  background: var(--color-slate-50);
+  border-style: dashed;
+}
+.journeyStep:hover .journeyCard {
+  box-shadow: 0 2px 8px #26252218;
+}
+.journeyStep[aria-pressed="true"] .journeyCard {
+  box-shadow: 0 0 0 2px white, 0 0 0 4px var(--color-teal-600);
+}
+.journeyCard > span:last-child .lucide,
+.microJourney .lucide {
+  width: 14px;
+  height: 14px;
+}
+.journeyDetour {
+  display: block;
+  font-size: 12px;
+}
+.journeyProgress {
+  transition: stroke-dashoffset 1s linear;
+}
+.journey details {
+  margin: 0;
+  padding: 11px 17px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.journey summary:hover,
+.campaignJourneys button:hover {
+  color: var(--orange);
+}
+.campaignJourneys > button {
+  border-bottom: 1px solid var(--line);
+}
+.campaignJourneys .microJourney {
+  max-width: 64%;
+  justify-content: flex-end;
+}
+.microJourney [data-state] {
+  height: 6px;
+  width: 11px;
+  border-radius: 4px;
+  background: currentColor;
+}
+.microJourney [data-state="planned"] {
+  background: var(--color-slate-200);
+}
+.microJourney :is([data-state="cancelled"], [data-state="skipped"]) {
+  background: transparent;
+  border: 1px dashed var(--color-slate-400);
+}
 @media (max-width: 1220px) {
   .kpis {
     gap: 10px;
@@ -964,7 +1090,7 @@ pre {
     align-items: end;
   }
   .row.monitor {
-    grid-template-columns: 1fr 1fr 128px 1fr 0.75fr 15px;
+    grid-template-columns: 1fr 1fr 218px 0.65fr 15px;
     gap: 10px;
   }
 }
@@ -1032,21 +1158,16 @@ pre {
   .row.roster > div:last-child {
     grid-column: 1/-1;
   }
-  .row.monitor .pill {
-    grid-row: 1;
-    grid-column: 2;
-    justify-self: end;
-  }
+  .row.monitor > b,
   .row.monitor > span:nth-child(2) {
     grid-column: 1/-1;
     color: var(--muted);
   }
-  .row.monitor > span:nth-child(5) {
-    text-align: right;
+  .row.monitor > b {
+    color: var(--ink);
   }
-  .row.monitor > span:nth-child(5):before {
-    content: "Next · ";
-    color: var(--muted);
+  .row.monitor > span:nth-child(4) {
+    text-align: right;
   }
   .row.monitor > svg {
     display: none;
@@ -1165,10 +1286,7 @@ pre {
     padding: 12px 0;
   }
   .drawer .goal {
-    padding: 12px;
-  }
-  dl {
-    grid-template-columns: 1fr 1fr;
+    min-width: 0;
   }
   .drawer > .flex {
     flex-wrap: wrap;

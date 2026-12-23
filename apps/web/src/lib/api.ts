@@ -1,4 +1,11 @@
-import type { Channel, EnrollmentStatus, WorkflowDefinition } from "@outreach/shared";
+import type {
+  Channel,
+  Continuation,
+  EnrollmentStatus,
+  NextMove,
+  RuntimeStep,
+  WorkflowDefinition,
+} from "@outreach/shared";
 
 export interface Health {
   database: boolean;
@@ -25,10 +32,18 @@ export interface Enrollment {
   current_node_id: string;
   next_action_at: string | null;
   retry_count: number;
-  context_json: { workflow?: WorkflowDefinition };
+  context_json: {
+    workflow?: WorkflowDefinition;
+    scheduledAt?: string;
+    retryChannel?: Channel;
+    lease?: string;
+    runtimeStepId?: string;
+  };
+  review_hint?: Pick<NextMove, "recommendedAction" | "suggestedDelaySeconds"> | null;
 }
 export interface Message {
   id: string;
+  idempotency_key?: string | null;
   channel: Channel;
   direction: "inbound" | "outbound";
   body: string;
@@ -37,6 +52,7 @@ export interface Message {
 }
 export interface Activity {
   id: string;
+  message_id?: string | null;
   event_type: string;
   details: Record<string, unknown>;
   created_at: string;
@@ -51,6 +67,8 @@ export interface Detail {
   streamer: Streamer;
   messages: Message[];
   activity_logs: Activity[];
+  continuations?: RuntimeStep[];
+  nextMove?: NextMove | null;
 }
 interface Generation {
   name: string;
@@ -145,6 +163,8 @@ export const api = {
   activity: (signal: AbortSignal) => request<Activity[]>("/activity?limit=500", signal),
   detail: (signal: AbortSignal, id: string) =>
     request<Detail>("/enrollments/" + encodeURIComponent(id), signal),
+  continue: (id: string, action: Continuation) =>
+    request<{ queued: true }>("/enrollments/" + encodeURIComponent(id) + "/continue", undefined, action),
   saveStreamer: (data: Omit<Streamer, "id">, id?: string) => save<Streamer>("/streamers", data, id),
   saveCampaign: (data: Omit<Campaign, "id">, id?: string) => save<Campaign>("/campaigns", data, id),
   generate: (prompt: string, goal?: string) =>

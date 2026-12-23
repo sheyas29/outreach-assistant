@@ -597,3 +597,243 @@ it("does not classify conflicting threads or revive a terminal enrollment with a
   expect((await detail(first)).enrollment.status).toBe("opted_out");
   expect((await detail(second)).enrollment.last_inbound_at).toBeNull();
 });
+
+const move = { recommendedAction: "send_reply_and_wait", summaryLine: "They need payment details.",
+  suggestedReplyDraft: "Thanks for asking!", suggestedDelaySeconds: 86400, needsManualInfo: true } as const;
+const approved = { body: "Edited copy {{literal}}", channel: "discord", fallbackChannel: "email" };
+const reminder = { mode: "review_reminder", delaySeconds: 60 };
+const followup = { mode: "send_followup", delaySeconds: 60, message: { channel: "email", body: "Checking back" } };
+const resume = (id: string, data: unknown, status = 202) => api("/enrollments/" + id + "/continue", "POST", data, status);
+const latest = async (id: string) => (await detail(id)).activity_logs.at(-1)?.id ?? null;
+
+async function paused() {
+  const graph = structuredClone(workflow);
+  graph.nodes = graph.nodes.filter(n => n.id !== "listen");
+  graph.edges = graph.edges.filter(e => e.from !== "listen");
+  graph.edges[1]!.to = "follow";
+  const id = await enroll(undefined, graph);
+  await tick();
+  calls.length = 0;
+  await processInboundMessage({ channel: "discord", sender: "123", providerEventId: randomUUID(),
+    body: "What is the rate?" }, async () => ({
+    classification: "reply", confidence: 1, reason: "Question", nextMove: move,
+  }));
+  expect((await detail(id)).enrollment.next_action_at).toBeNull();
+  return { id, expectedEventId: await latest(id), graph };
+}
+
+it("takes an explicit review branch without completing the goal or sending a draft", async () => {
+  const graph = structuredClone(workflow);
+  graph.nodes.push({ type: "review", id: "operator" });
+  graph.edges.find(e => e.trigger === "reply")!.to = "operator";
+  const id = await enroll(undefined, graph);
+  await tick();
+  await inbound();
+  await tick();
+  expect((await detail(id)).enrollment).toMatchObject({ status: "active", current_node_id: "operator", next_action_at: null });
+  expect(calls).toHaveLength(1);
+});
+
+it("classifies a second reply while paused, clears stale guidance and rejects a late continuation", async () => {
+  const { id, expectedEventId } = await paused();
+  expect((await detail(id)).nextMove).toEqual(move);
+  expect((await api("/enrollments"))[0].review_hint).toEqual({
+    recommendedAction: move.recommendedAction, suggestedDelaySeconds: 86400,
+  });
+  const classify = vi.fn().mockResolvedValue({ classification: "goal_met", confidence: 0.98, reason: "Submitted" });
+  await processInboundMessage({ channel: "discord", sender: "123", body: "Just submitted the form!",
+    providerEventId: randomUUID() }, classify);
+  expect(classify).toHaveBeenCalledOnce();
+  await resume(id, { expectedEventId, reply: approved }, 409);
+  await tick();
+  const result = await detail(id);
+  expect(result.nextMove).toBeNull();
+  expect(result.enrollment.status).toBe("completed");
+  expect(result.messages).toHaveLength(3);
+  expect(calls).toHaveLength(0);
+});
+
+it("queues one reply across tabs, reuses Discord 50007 to Brevo, then only reminds", async () => {
+  const { id, expectedEventId, graph } = await paused();
+  const submit = () => fetch(origin + "/enrollments/" + id + "/continue", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expectedEventId, reply: approved, recheck: reminder }),
+  });
+  const responses = await Promise.all([submit(), submit()]);
+  expect(responses.map(r => r.status).sort()).toEqual([202, 409]);
+  const dm = vi.fn().mockRejectedValue({ code: 50007, status: 403 });
+  const channels = new ChannelRegistry([
+    new DiscordChannelAdapter({ users: { fetch: async () => ({ send: dm }) } }),
+    new EmailChannelAdapter("team@example.org", { apiKey: "test", name: "Team" }),
+  ]);
+  const brevo = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ messageId: "<reply@example.org>" }));
+  try {
+    await Promise.all([tickOnce({ registry: channels }), tickOnce({ registry: channels })]);
+    expect(dm).toHaveBeenCalledExactlyOnceWith(approved.body);
+    expect(brevo).toHaveBeenCalledExactlyOnceWith("https://api.brevo.com/v3/smtp/email",
+      expect.objectContaining({ body: expect.stringContaining(approved.body) }));
+  } finally {
+    brevo.mockRestore();
+  }
+  const result = await detail(id);
+  expect(result.enrollment.context_json.workflow).toEqual(graph);
+  expect((await api("/campaigns/" + result.campaign.id)).workflow_json).toEqual(graph);
+  expect(result.messages.slice(-2)).toMatchObject([
+    { channel: "discord", delivery_status: "failed", body: approved.body },
+    { channel: "email", delivery_status: "sent", body: approved.body, direction: "outbound" },
+  ]);
+  expect(result.continuations).toMatchObject([
+    { type: "human_reply", status: "completed", origin_step_id: "delay", executed_at: expect.any(String) },
+    { type: "wait_recheck", status: "scheduled", mode: "review_reminder" },
+  ]);
+  expect(result.enrollment.next_action_at).toBeTruthy();
+  await due(id);
+  await Promise.all([tick(), tick()]);
+  expect((await detail(id)).enrollment.next_action_at).toBeNull();
+  expect((await detail(id)).continuations[1].status).toBe("completed");
+  expect(calls).toHaveLength(0);
+});
+
+it("snoozes silently, replaces a stale timer and claims a follow-up once across workers", async () => {
+  const { id, expectedEventId } = await paused();
+  await resume(id, { expectedEventId, recheck: reminder });
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("waiting");
+  await resume(id, { expectedEventId: await latest(id), recheck: followup });
+  await tick();
+  expect(calls).toHaveLength(0);
+  await due(id);
+  const lock = await pool.connect();
+  try {
+    await lock.query("BEGIN");
+    await lock.query("SELECT id FROM enrollments WHERE id = $1 FOR UPDATE", [id]);
+    await tick();
+    expect(calls).toHaveLength(0);
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+  }
+  await Promise.all([tick(), tick()]);
+  await tick();
+  expect(calls).toMatchObject([{ body: "Checking back", channel: "email" }]);
+  const result = await detail(id);
+  expect(result.enrollment).toMatchObject({ status: "awaiting_reply", next_action_at: null });
+  expect(result.continuations).toMatchObject([{ status: "cancelled" }, { status: "completed" }]);
+  await inbound();
+  expect((await detail(id)).activity_logs.at(-1).event_type).toBe("review_required");
+});
+
+it.each(["reply", "goal_met", "STOP", "completed", "opted_out"] as const)(
+  "cancels claimed and scheduled runtime actions when %s wins", async reason => {
+    const { id, expectedEventId } = await paused();
+    await resume(id, { expectedEventId, reply: approved, recheck: followup });
+    const [job] = await claimDue(1);
+    expect(job).toBeDefined();
+    if (reason === "completed" || reason === "opted_out") {
+      await api("/enrollments/" + id + "/stop", "POST", { reason });
+    } else if (reason === "STOP") {
+      const generate = vi.fn();
+      await processInboundMessage({ channel: "discord", sender: "123", body: "STOP", providerEventId: randomUUID() },
+        input => classifyInboundReply(input, { model: "test", generate }));
+      expect(generate).not.toHaveBeenCalled();
+    } else await inbound({ classification: reason });
+    await dispatch(job!, registry);
+    await tick();
+    const result = await detail(id);
+    expect(calls).toHaveLength(0);
+    expect(result.enrollment.next_action_at).toBeNull();
+    expect(result.continuations).toMatchObject(Array(2).fill({ status: "cancelled", cancelled_reason: expect.any(String) }));
+    if (reason !== "reply") {
+      expect(result.enrollment.status).toBe(["STOP", "opted_out"].includes(reason) ? "opted_out" : "completed");
+      await resume(id, { expectedEventId: await latest(id), reply: approved }, 409);
+    }
+  });
+
+it("retries timed follow-ups with the same key and cancels them on a new inbound", async () => {
+  const { id, expectedEventId } = await paused();
+  await resume(id, { expectedEventId, recheck: followup });
+  send = async () => limited;
+  for (let i = 0; i < 2; i++) {
+    await due(id);
+    await tick();
+  }
+  expect(calls).toHaveLength(2);
+  expect(calls[0]!.idempotencyKey).toBe(calls[1]!.idempotencyKey);
+  expect((await detail(id)).enrollment.retry_count).toBe(2);
+  await inbound();
+  await tick();
+  expect((await detail(id)).continuations[0].status).toBe("cancelled");
+  expect(calls).toHaveLength(2);
+});
+
+it("holds ambiguous delivery on lease expiry and cancels the dependent follow-up", async () => {
+  const { id, expectedEventId } = await paused();
+  await resume(id, { expectedEventId, reply: approved, recheck: followup });
+  await claimDue(1);
+  await due(id);
+  await tick();
+  const result = await detail(id);
+  expect(result.continuations).toMatchObject([{ status: "failed" }, { status: "cancelled" }]);
+  expect(result.enrollment.next_action_at).toBeNull();
+  expect(calls).toHaveLength(0);
+});
+
+it("rejects missing copy, invalid timers and obsolete reviews", async () => {
+  const { id, expectedEventId } = await paused();
+  await resume(id, { expectedEventId, recheck: { mode: "send_followup", delaySeconds: 60 } }, 400);
+  await resume(id, { expectedEventId, recheck: { ...reminder, delaySeconds: -1 } }, 400);
+  await resume(id, { expectedEventId, reply: { ...approved, body: " " } }, 400);
+  await inbound();
+  await resume(id, { expectedEventId, reply: approved }, 409);
+  expect((await detail(id)).continuations).toEqual([]);
+});
+
+it("keeps another streamer on the original campaign schedule when a snoozed streamer opts out", async () => {
+  const { id, expectedEventId, graph } = await paused();
+  const { campaign } = await detail(id);
+  const other = await api("/streamers", "POST", { name: "Other", discord_id: "321" }, 201);
+  const batch = await api("/campaigns/" + campaign.id + "/enrollments", "POST", { streamerId: other.id }, 201);
+  const peer = batch.enrollments[0].id;
+  await tick();
+  const before = await detail(peer);
+  await resume(id, { expectedEventId, recheck: followup });
+  await inbound({ body: "Please stop emailing me" });
+  const after = await detail(id);
+  expect(after.enrollment).toMatchObject({ status: "opted_out", next_action_at: null });
+  expect(after.continuations[0].status).toBe("cancelled");
+  expect(await detail(peer)).toEqual(before);
+  expect(before.enrollment.context_json.workflow).toEqual(graph);
+  expect(calls.map(call => call.recipient)).toEqual(["321"]);
+});
+
+it("cancels a due reminder on a second email and stores only the latest decision for review", async () => {
+  const { id, expectedEventId } = await paused();
+  await resume(id, { expectedEventId, recheck: reminder });
+  await due(id);
+  const classify = vi.fn().mockResolvedValue({
+    classification: "reply", reason: "More questions", confidence: 1, nextMove: null,
+  });
+  await processInboundMessage({ channel: "email", sender: "sky@example.org", providerEventId: randomUUID(),
+    body: "Also, can I bring a guest?" }, classify);
+  await tick();
+  const result = await detail(id);
+  expect(classify).toHaveBeenCalledOnce();
+  expect(result.nextMove).toBeNull();
+  expect(result.continuations[0].status).toBe("cancelled");
+  expect(result.enrollment.next_action_at).toBeNull();
+  expect(result.activity_logs.at(-1).event_type).toBe("review_required");
+  expect(calls).toHaveLength(0);
+});
+
+it("awaits a fresh reply after an approved message without a timer", async () => {
+  const { id, expectedEventId } = await paused();
+  await resume(id, { expectedEventId, reply: approved });
+  await tick();
+  await tick();
+  const result = await detail(id);
+  expect(result.enrollment).toMatchObject({ status: "awaiting_reply", next_action_at: null });
+  expect(result.continuations).toMatchObject([{ type: "human_reply", status: "completed" }]);
+  await inbound({ classification: "goal_met" });
+  expect((await detail(id)).enrollment.status).toBe("completed");
+  expect(calls).toHaveLength(1);
+});

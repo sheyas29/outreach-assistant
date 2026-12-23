@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   Activity,
@@ -10,12 +10,12 @@ import {
   UserPlus,
   Gamepad2,
   Mail,
-  Timer,
-  RotateCcw,
   Flag,
   GitBranch,
 } from "lucide-react";
-import { api, type Activity as Event, type Enrollment, type Campaign } from "./lib/api";
+import { api, type Activity as Event, type Enrollment } from "./lib/api";
+import type { Continuation } from "@outreach/shared";
+import { NextMoveCard } from "./NextMoveCard";
 import { useAction, useResource, useWorkspace } from "./lib/data";
 import {
   Avatar,
@@ -34,14 +34,10 @@ import {
   statuses,
   time,
 } from "./ui";
-import { stepName } from "./lib/workflow";
+import { JourneyMicroStepper, JourneyTrack, useJourneyEvents } from "./JourneyTrack";
+import { buildRunJourney } from "./lib/journey";
 import { eventName, explanation } from "./lib/activity";
 
-function current(e: Enrollment, campaign?: Campaign) {
-  const nodes = e.context_json?.workflow?.nodes ?? campaign?.workflow_json.nodes ?? [];
-  const index = nodes.findIndex((n) => n.id === e.current_node_id);
-  return index === -1 ? "—" : stepName(nodes[index]!, index);
-}
 const metrics = [
   ["Active / waiting", Activity, "active", ["active", "waiting"]],
   ["Awaiting reply", MessageCircle, "awaiting_reply", ["awaiting_reply"]],
@@ -51,6 +47,7 @@ const metrics = [
 ] as const;
 export function Monitor() {
   const { enrollments, campaigns, streamers, inspect, enroll, ready } = useWorkspace();
+  const { grouped, error } = useJourneyEvents();
   const [campaign, setCampaign] = useState("");
   const [status, setStatus] = useState("");
   const byCampaign = enrollments.filter((e) => !campaign || e.campaign_id === campaign);
@@ -95,12 +92,12 @@ export function Monitor() {
           <CampaignFilter value={campaign} set={setCampaign} />
           <Filter label="All statuses" value={status} set={setStatus} items={Object.entries(statuses)} />
         </div>
+        <ErrorLine error={error && "Recent activity unavailable. Some fallback indicators may be missing."} />
         <div className="row monitor labels">
           <span>Streamer</span>
           <span>Campaign</span>
-          <span>Status</span>
-          <span>Current step</span>
-          <span>Next action</span>
+          <span>Journey</span>
+          <span>Scheduled</span>
           <span />
         </div>
         {visible.map((e) => {
@@ -113,10 +110,9 @@ export function Monitor() {
                 {person?.name ?? "Unknown streamer"}
               </b>
               <span>{project?.name ?? "Unknown campaign"}</span>
-              <Status value={e.status} />
-              <span>{current(e, project)}</span>
+              <JourneyMicroStepper run={e} campaign={project} events={grouped.get(e.id)} />
               <span title={e.next_action_at ? time(e.next_action_at) : undefined}>
-                {relative(e.next_action_at)}
+                {e.context_json.lease ? "Sending" : relative(e.next_action_at)}
               </span>
               <ChevronRight />
             </button>
@@ -162,9 +158,20 @@ export function Monitor() {
     </>
   );
 }
-function LogEntry({ event }: { event: Event }) {
+function LogEntry({ event, select, selected }: { event: Event; select?: () => void; selected?: boolean }) {
   const { inspect } = useWorkspace();
   const text = explanation(event);
+  if (select)
+    return (
+      <button className="logItem w-full text-left" onClick={select} aria-pressed={selected}>
+        <i />
+        <span>
+          <b>{eventName(event.event_type)}</b>
+          {text && <span className="mt-1 block text-[var(--muted)]">{text}</span>}
+        </span>
+        <time>{time(event.created_at)}</time>
+      </button>
+    );
   return (
     <div className="logItem">
       <i />
@@ -241,17 +248,86 @@ export function ActivityLog() {
   );
 }
 export function Inspector({ id, close }: { id: string; close: () => void }) {
-  const { live, revision, refresh, campaigns } = useWorkspace();
+  const { live, revision, refresh, campaigns, notify } = useWorkspace();
   const { data, error } = useResource(api.detail, revision, live, id);
   const action = useAction();
   const [stopped, setStopped] = useState<Enrollment>();
   const e = stopped ?? data?.enrollment;
+  const [selected, setSelected] = useState<string>();
+  const track = useRef<HTMLDivElement>(null);
+  const history = useRef<HTMLDivElement>(null);
+  const graph = e?.context_json.workflow ?? campaigns.find((c) => c.id === e?.campaign_id)?.workflow_json;
+  const journey =
+    data &&
+    e &&
+    graph &&
+    buildRunJourney(
+      graph,
+      e,
+      data.messages,
+      data.activity_logs,
+      {
+        name: data.streamer.name,
+        goal: data.campaign.goal,
+      },
+      data.continuations,
+    );
+  function selectStep(step: string, fromHistory = false) {
+    setSelected(step);
+    requestAnimationFrame(() => {
+      const container = fromHistory ? track : history;
+      container.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.scrollIntoView({
+        block: "nearest",
+        inline: "nearest",
+      });
+    });
+  }
   const locked =
     action.pending || e?.status === "completed" || e?.status === "opted_out" || e?.status === "failed";
   function stop(reason: "completed" | "opted_out") {
     void action.run(async () => {
       setStopped(await api.stop(id, reason));
       refresh();
+    });
+  }
+  const lastEvent = data?.activity_logs.at(-1);
+  const inbound = data?.messages.findLast((m) => m.direction === "inbound");
+  const review = journey?.state === "review";
+  // Never re-stage a previous draft after the operator has already acted on it.
+  const lastDecision = data?.activity_logs.findLast((event) =>
+    ["inbound", "continuation_added", "sent"].includes(event.event_type),
+  );
+  const move = review && lastDecision?.event_type === "inbound" ? data?.nextMove : null;
+  const alternatives = (
+    <>
+      <button
+        className={"btn" + (!review || move?.recommendedAction === "verify_goal_met" ? " dark" : "")}
+        disabled={locked}
+        onClick={() => stop("completed")}
+      >
+        <Flag />
+        Mark goal met
+      </button>
+      <button
+        className={"btn " + (move?.recommendedAction === "confirm_opt_out" ? "primary" : "danger")}
+        disabled={locked}
+        onClick={() => stop("opted_out")}
+      >
+        <UserMinus />
+        Opt out streamer
+      </button>
+    </>
+  );
+  function approve(input: Omit<Continuation, "expectedEventId">) {
+    void action.run(async () => {
+      try {
+        await api.continue(id, { ...input, expectedEventId: lastEvent?.id ?? null });
+        setSelected(undefined);
+        track.current?.scrollIntoView({ block: "start" });
+        notify(input.reply ? "Reply queued" : "Check-in scheduled");
+      } finally {
+        refresh();
+      }
     });
   }
   return (
@@ -270,78 +346,78 @@ export function Inspector({ id, close }: { id: string; close: () => void }) {
             <div className="mr-auto min-w-0">
               <h2>{data.streamer.name}</h2>
               <p>{data.streamer.email || "No email"}</p>
-              <p>Discord · {data.streamer.discord_id || "Missing"}</p>
+              <p>{data.streamer.discord_id ? "Discord available" : "No Discord account"}</p>
             </div>
-            <Status value={e.status} />
+            {journey?.state === "review" ? (
+              <span className="pill waiting">Paused for review</span>
+            ) : (
+              <Status value={e.status} />
+            )}
           </div>
-          <div className="goal">
+          <div className="goal" ref={track}>
             <h2>{data.campaign.name}</h2>
             <p>{data.campaign.goal}</p>
-            <dl>
-              <div>
-                <dt>
-                  <GitBranch />
-                  Current step
-                </dt>
-                <dd>
-                  {current(
-                    e,
-                    campaigns.find((c) => c.id === e.campaign_id),
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt>
-                  <Timer />
-                  Next action
-                </dt>
-                <dd title={e.next_action_at ? time(e.next_action_at) : undefined}>
-                  {relative(e.next_action_at)}
-                </dd>
-              </div>
-              <div>
-                <dt>
-                  <RotateCcw />
-                  Retries
-                </dt>
-                <dd>{e.retry_count}</dd>
-              </div>
-            </dl>
+            {journey ? (
+              <JourneyTrack journey={journey} selected={selected} onSelect={selectStep}>
+                {review && (
+                  <NextMoveCard
+                    key={lastEvent?.id}
+                    move={move}
+                    disabled={locked}
+                    submit={approve}
+                    channel={inbound?.channel ?? (data.streamer.discord_id ? "discord" : "email")}
+                  >
+                    {alternatives}
+                  </NextMoveCard>
+                )}
+              </JourneyTrack>
+            ) : (
+              <p>Workflow unavailable.</p>
+            )}
           </div>
-          <div className="flex flex-wrap gap-2">
-            <button className="btn dark" disabled={locked} onClick={() => stop("completed")}>
-              <Flag />
-              Mark goal met
-            </button>
-            <button className="btn danger" disabled={locked} onClick={() => stop("opted_out")}>
-              <UserMinus />
-              Opt out streamer
-            </button>
-          </div>
-          {e.status === "failed" && <p>Outreach stopped. Review the decision history below.</p>}
+          {!review && <div className="flex flex-wrap gap-2">{alternatives}</div>}
           <ErrorLine error={action.error} />
-          <section className="stack">
-            <h2>Conversation</h2>
-            {!data.messages.length && <p>No messages yet.</p>}
-            {data.messages.map((m) => (
-              <div key={m.id} className={"bubble " + m.direction}>
-                <div>
-                  {m.channel === "discord" ? <Gamepad2 /> : <Mail />}
-                  {channels[m.channel]} · {m.direction === "outbound" ? "Agency" : "Streamer"}
-                  <span className={"pill " + m.delivery_status}>{m.delivery_status}</span>
-                </div>
-                <p>{m.body}</p>
-                <time>{time(m.created_at)}</time>
-              </div>
-            ))}
-          </section>
-          <section>
-            <h2>Engine & AI decisions</h2>
-            {!data.activity_logs.length && <p>No decisions recorded yet.</p>}
-            {data.activity_logs.map((event) => (
-              <LogEntry event={event} key={event.id} />
-            ))}
-          </section>
+          <div ref={history} className="stack">
+            <section className="stack">
+              <h2 className="mb-0!">Conversation</h2>
+              {!data.messages.length && <p>No messages yet.</p>}
+              {data.messages.map((m) => {
+                const step = journey?.messageSteps.get(m.id);
+                return (
+                  <button
+                    key={m.id}
+                    className={"bubble text-left " + m.direction}
+                    aria-pressed={step ? selected === step : undefined}
+                    disabled={!step}
+                    onClick={() => step && selectStep(step, true)}
+                  >
+                    <span>
+                      {m.channel === "discord" ? <Gamepad2 /> : <Mail />}
+                      {channels[m.channel]} · {m.direction === "outbound" ? "Agency" : "Streamer"}
+                      <span className={"pill " + m.delivery_status}>{m.delivery_status}</span>
+                    </span>
+                    <span className="my-2 block whitespace-pre-wrap text-[13px]">{m.body}</span>
+                    <time>{time(m.created_at)}</time>
+                  </button>
+                );
+              })}
+            </section>
+            <section>
+              <h2>Engine & AI decisions</h2>
+              {!data.activity_logs.length && <p>No decisions recorded yet.</p>}
+              {data.activity_logs.map((event) => {
+                const step = journey?.eventSteps.get(event.id);
+                return (
+                  <LogEntry
+                    event={event}
+                    key={event.id}
+                    selected={selected === step}
+                    select={step ? () => selectStep(step, true) : undefined}
+                  />
+                );
+              })}
+            </section>
+          </div>
         </>
       )}
     </Drawer>

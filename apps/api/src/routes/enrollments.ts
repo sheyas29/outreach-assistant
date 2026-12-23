@@ -1,9 +1,10 @@
 import { Router } from "express";
 import { z } from "zod";
-import { EnrollmentStatusSchema, WorkflowDefinitionSchema } from "@outreach/shared";
+import { ContinuationSchema, EnrollmentStatusSchema, WorkflowDefinitionSchema } from "@outreach/shared";
 import { pool } from "../db/pool.ts";
 import { transaction } from "../db/transaction.ts";
 import { stop } from "../engine/state.ts";
+import { continueEnrollment } from "../engine/continuations.ts";
 import { checkGraph, respond } from "./resources.ts";
 
 export const enrollments = Router();
@@ -39,8 +40,15 @@ enrollments.get("/enrollments", async (request, response) => {
     status: EnrollmentStatusSchema.optional(),
   }).parse(request.query);
   const result = await pool.query(
-    `SELECT * FROM enrollments WHERE ($1::uuid IS NULL OR campaign_id = $1)
-       AND ($2::text IS NULL OR status = $2) ORDER BY created_at DESC, id`,
+    `SELECT e.*, CASE WHEN e.next_action_at IS NULL AND e.status IN ('active','waiting','awaiting_reply')
+                         AND NOT (e.context_json ? 'runtimeStepId')
+       THEN (SELECT CASE WHEN details->'nextMove'->>'recommendedAction' IS NOT NULL THEN
+               jsonb_build_object('recommendedAction', details->'nextMove'->>'recommendedAction',
+               'suggestedDelaySeconds', details->'nextMove'->'suggestedDelaySeconds')
+               END FROM activity_logs WHERE enrollment_id = e.id AND event_type IN ('inbound','continuation_added','sent')
+             ORDER BY created_at DESC, id DESC LIMIT 1) END AS review_hint
+     FROM enrollments e WHERE ($1::uuid IS NULL OR campaign_id = $1)
+       AND ($2::text IS NULL OR status = $2) ORDER BY e.created_at DESC, e.id`,
     [filters.campaignId, filters.status]);
   response.json(result.rows);
 });
@@ -50,6 +58,10 @@ enrollments.get("/enrollments/:id", async (request, response) => {
   const result = await pool.query(
     `SELECT to_jsonb(e) AS enrollment, to_jsonb(s) AS streamer,
             jsonb_build_object('id', c.id, 'name', c.name, 'goal', c.goal) AS campaign,
+            (SELECT details->'nextMove' FROM activity_logs WHERE enrollment_id = e.id AND event_type = 'inbound'
+             ORDER BY created_at DESC, id DESC LIMIT 1) AS "nextMove",
+            COALESCE((SELECT jsonb_agg(r ORDER BY r.created_at, r.id)
+                      FROM enrollment_runtime_steps r WHERE r.enrollment_id = e.id), '[]') AS continuations,
             COALESCE((SELECT jsonb_agg(m ORDER BY m.created_at, m.id)
                       FROM messages m WHERE m.enrollment_id = e.id), '[]') AS messages,
             COALESCE((SELECT jsonb_agg(a ORDER BY a.created_at, a.id)
@@ -57,6 +69,16 @@ enrollments.get("/enrollments/:id", async (request, response) => {
      FROM enrollments e JOIN streamers s ON s.id = e.streamer_id
      JOIN campaigns c ON c.id = e.campaign_id WHERE e.id = $1`, [id]);
   respond(response, result.rows[0]);
+});
+
+enrollments.post("/enrollments/:id/continue", async (request, response) => {
+  const id = z.uuid().parse(request.params.id);
+  const result = await continueEnrollment(id, ContinuationSchema.parse(request.body));
+  if (result === "missing") return response.status(404).json({ error: "Enrollment not found" });
+  if (result === "conflict") return response.status(409).json({
+    error: "This enrollment has changed or is no longer available. Refresh and review the latest activity.",
+  });
+  response.status(202).json({ queued: true });
 });
 
 enrollments.post("/enrollments/:id/stop", async (request, response) => {

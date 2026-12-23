@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
-import type { Channel } from "@outreach/shared";
+import type { Channel, RuntimeStep } from "@outreach/shared";
 import type { PoolClient } from "pg";
 import { ChannelRegistry, unconfigured } from "../channels/registry.ts";
 import type { SendPayload, SendResult } from "../channels/types.ts";
 import { pool } from "../db/pool.ts";
 import { transaction } from "../db/transaction.ts";
 import {
-  advance, enrollmentQuery, enter, hold, log, schedule, stop, superseded,
+  advance, cancelRuntime, enrollmentQuery, enter, hold, log, schedule, stop, superseded,
   type Enrollment, type Node,
 } from "./state.ts";
 import { renderTemplate } from "./template.ts";
+import { finishRuntime } from "./continuations.ts";
 
 interface Dispatch {
   row: Enrollment;
@@ -18,14 +19,16 @@ interface Dispatch {
   messageId: string;
   lease: string;
   payload: SendPayload;
+  runtime?: RuntimeStep;
 }
 
 async function prepare(client: PoolClient, row: Enrollment, node: Node,
-  channel: Channel): Promise<Dispatch | undefined> {
+  channel: Channel, runtime?: RuntimeStep): Promise<Dispatch | undefined> {
   const idempotencyKey = `${row.id}:${node.id}:${channel}`;
   const contacts = { discord: row.discord_id, email: row.email };
   const recipient = contacts[channel] ?? "";
-  const body = renderTemplate(node.template!, { ...row.context_json, name: row.name, goal: row.goal });
+  const body = runtime ? runtime.body! :
+    renderTemplate(node.template!, { ...row.context_json, name: row.name, goal: row.goal });
   const inserted = await client.query<{ id: string }>(
     `INSERT INTO messages (enrollment_id, channel, direction, recipient, body, delivery_status, idempotency_key)
      VALUES ($1, $2, 'outbound', $3, $4, 'pending', $5)
@@ -36,11 +39,14 @@ async function prepare(client: PoolClient, row: Enrollment, node: Node,
     const { rows: [existing] } = await client.query(
       "SELECT id, delivery_status FROM messages WHERE idempotency_key = $1 FOR UPDATE", [idempotencyKey]);
     if (existing.delivery_status === "sent") {
-      await advance(client, row, "next");
+      if (runtime) await finishRuntime(client, row, runtime);
+      else await advance(client, row, "next");
       return;
     }
     if (existing.delivery_status !== "failed" || row.context_json.retryChannel !== channel) {
-      await hold(client, row.id, "Check the previous delivery before sending again.");
+      const reason = "Check the previous delivery before sending again.";
+      if (runtime) await finishRuntime(client, row, runtime, reason);
+      else await hold(client, row.id, reason);
       return;
     }
     messageId = existing.id as string;
@@ -67,7 +73,7 @@ async function prepare(client: PoolClient, row: Enrollment, node: Node,
      WHERE id = $1`, [row.id, lease, channel]);
   return {
     row, node, channel, messageId, lease,
-    payload,
+    payload, runtime,
   };
 }
 
@@ -81,7 +87,23 @@ export async function claimDue(limit: number): Promise<Dispatch[]> {
     for (const row of rows) {
       const node = row.workflow.nodes.find(step => step.id === row.current_node_id);
       if (row.superseded) {
+        await cancelRuntime(client, row.id, "A newer reply superseded this action.");
         await hold(client, row.id, "A newer reply superseded this action.");
+      } else if (row.context_json.runtimeStepId) {
+        const { rows: [step] } = await client.query<RuntimeStep>(
+          `UPDATE enrollment_runtime_steps SET status = 'executing'
+           WHERE id = $1 AND enrollment_id = $2 AND status IN ('scheduled', 'executing') RETURNING *`,
+          [row.context_json.runtimeStepId, row.id]);
+        if (!step) {
+          await hold(client, row.id, "The scheduled check-in is unavailable.");
+        } else if (step.mode === "review_reminder") {
+          await finishRuntime(client, row, step);
+        } else {
+          const send: Node = { id: step.id, type: "send", channel: step.channel!,
+            fallbackChannel: step.fallback_channel ?? undefined };
+          const job = await prepare(client, row, send, row.context_json.retryChannel ?? step.channel!, step);
+          if (job) jobs.push(job);
+        }
       } else if (row.status === "awaiting_reply") {
         await advance(client, row, "timeout");
       } else if (row.status === "waiting" && node?.type === "wait") {
@@ -116,7 +138,7 @@ async function deliver(job: Dispatch, registry: ChannelRegistry): Promise<SendRe
 }
 
 async function finalize(job: Dispatch, result: SendResult | undefined, baseDelayMs: number) {
-  const { row, channel, node, lease, messageId } = job;
+  const { row, channel, node, lease, messageId, runtime } = job;
   return transaction(async client => {
     const { rows: [current] } = await client.query<Enrollment>(
       `${enrollmentQuery} WHERE e.id = $1 FOR UPDATE OF e`, [row.id]);
@@ -132,18 +154,25 @@ async function finalize(job: Dispatch, result: SendResult | undefined, baseDelay
     // Record the provider outcome even if a reply or manual stop invalidated our lease.
     if (!current || current.status !== row.status || current.context_json.lease !== lease) return;
     if (!result || current.superseded) {
+      await cancelRuntime(client, row.id, "Delivery eligibility changed.");
       await hold(client, row.id, "Delivery eligibility changed.");
     } else if (result.ok) {
-      await advance(client, row, "next");
+      if (runtime) await finishRuntime(client, row, runtime);
+      else await advance(client, row, "next");
     } else if (result.retryable && row.retry_count < 3) {
       const delayMs = baseDelayMs * 2 ** row.retry_count;
       const retry = { channel, count: row.retry_count + 1 };
-      await schedule(client, row.id, node.id, "waiting", delayMs, retry);
-      await log(client, row.id, "retry_scheduled", { ...retry, delayMs }, messageId);
+      await schedule(client, row.id, row.current_node_id, "waiting", delayMs, retry, runtime?.id);
+      if (runtime) await client.query(
+        `UPDATE enrollment_runtime_steps SET status = 'scheduled', scheduled_at = e.next_action_at
+         FROM enrollments e WHERE enrollment_id = e.id AND enrollment_runtime_steps.id = $1`, [runtime.id]);
+      await log(client, row.id, "retry_scheduled", { ...retry, delayMs, nodeId: node.id }, messageId);
     } else if (node.fallbackChannel && channel !== node.fallbackChannel) {
-      await log(client, row.id, "fallback", { from: channel, to: node.fallbackChannel });
+      await log(client, row.id, "fallback", { from: channel, to: node.fallbackChannel, nodeId: node.id });
       await client.query("UPDATE enrollments SET retry_count = 0 WHERE id = $1", [row.id]);
-      return prepare(client, { ...row, retry_count: 0 }, node, node.fallbackChannel);
+      return prepare(client, { ...row, retry_count: 0 }, node, node.fallbackChannel, runtime);
+    } else if (runtime) {
+      await finishRuntime(client, row, runtime, "Delivery failed. Review the conversation before trying again.");
     } else if (row.workflow.edges.some(edge => edge.from === node.id && edge.trigger === "on_failure")) {
       await advance(client, row, "on_failure");
     } else {

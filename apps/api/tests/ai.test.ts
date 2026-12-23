@@ -37,6 +37,66 @@ async function post(ai?: Gemini) {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("workflow generation", () => {
+  const requested = { prompt: "If they ask questions about payment, route for human follow-up. Remind only on timeout." };
+  const branch = {
+    ...valid,
+    nodes: [...workflow.nodes, { id: "operator", type: "review" }],
+    edges: [{ ...workflow.edges[0], to: "operator" }, workflow.edges[1]],
+  };
+  const linear = {
+    ...valid,
+    nodes: [{ id: "listen", type: "wait", waitSeconds: 120 }, workflow.nodes[1]],
+    edges: [{ ...workflow.edges[1], trigger: "next" }],
+  };
+
+  it("keeps a requested review and timeout on the first pass", async () => {
+    const generate = vi.fn().mockResolvedValue(output(branch));
+    const draft = await generateWorkflowFromPrompt(requested, { generate, model });
+    expect(draft.repairAttempted).toBe(false);
+    expect(draft.workflow.edges).toEqual(branch.edges);
+    expect(generate).toHaveBeenCalledOnce();
+  });
+
+  it("allows a repair to redirect premature completion to the requested review", async () => {
+    const generate = vi.fn().mockResolvedValueOnce(output(valid)).mockResolvedValueOnce(output(branch));
+    const draft = await generateWorkflowFromPrompt(requested, { generate, model });
+    expect(draft.repairAttempted).toBe(true);
+    expect(draft.workflow.edges).toEqual(branch.edges);
+  });
+
+  it("recovers the original reply path if a repair drops it while fixing an invalid edge", async () => {
+    const extra = { id: "invalid", trigger: "next", from: "operator", to: "end" };
+    const generate = vi.fn().mockResolvedValueOnce(output({ ...branch, edges: [...branch.edges, extra] }))
+      .mockResolvedValueOnce(output(linear));
+    const draft = await generateWorkflowFromPrompt(requested, { generate, model });
+    expect(draft.repairAttempted).toBe(true);
+    expect(draft.workflow.edges).toEqual(branch.edges);
+    expect(draft.workflow.nodes).toEqual(branch.nodes);
+  });
+
+  it("repairs even a structurally valid linear response when a handoff was requested", async () => {
+    const generate = vi.fn().mockResolvedValue(output(linear));
+    const draft = await generateWorkflowFromPrompt(requested, { generate, model });
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(draft.workflow.nodes).toContainEqual({ id: "listen", type: "await_reply", timeoutSeconds: 120 });
+    expect(draft.workflow.edges).toContainEqual(workflow.edges[1]);
+    expect(draft.workflow.edges).toContainEqual({ id: "reply", trigger: "reply", from: "listen", to: "review" });
+  });
+
+  it("preserves two reply windows when a stray unsupported intent trigger breaks Zod parsing", async () => {
+    const edges = [
+      branch.edges[0], { ...workflow.edges[1], to: "second" },
+      { id: "c", trigger: "reply", from: "second", to: "operator" },
+      { id: "d", trigger: "timeout", from: "second", to: "end" },
+    ];
+    const nodes = [...branch.nodes, { id: "second", type: "await_reply", timeoutSeconds: 3600 }];
+    const generate = vi.fn().mockResolvedValueOnce(output({ ...branch, nodes,
+      edges: [...edges, { id: "e", trigger: "goal_met", from: "listen", to: "end" }] }))
+      .mockResolvedValueOnce(output(linear));
+    const draft = await generateWorkflowFromPrompt(input, { generate, model });
+    expect(draft.workflow).toMatchObject({ nodes, edges });
+    expect(draft.repairAttempted).toBe(true);
+  });
   it("reports the model that produced the draft after primary retries", async () => {
     vi.useFakeTimers();
     const generate = vi.fn<Gemini["generate"]>().mockImplementation(async params => {
@@ -102,6 +162,32 @@ describe("workflow generation", () => {
 
 describe("reply classification", () => {
   const reply = { campaignGoal: "Book a call", recentMessages: [], inboundBody: "Maybe" };
+  const nextMove = {
+    recommendedAction: "snooze_recheck", summaryLine: "They need a day to decide.",
+    suggestedReplyDraft: "Of course, take your time.", suggestedDelaySeconds: 86400, needsManualInfo: false,
+  };
+  const withMove = { classification: "reply", confidence: 0.9, reason: "Undecided", nextMove };
+  it("gets a bounded suggestion with the classification in a single call", async () => {
+    const generate = vi.fn().mockResolvedValue(output(withMove));
+    expect(await classifyInboundReply(reply, { generate, model })).toEqual(withMove);
+    expect(generate).toHaveBeenCalledOnce();
+    expect(generate.mock.calls[0]![0].config.responseSchema.properties.nextMove).toBeDefined();
+  });
+  it.each([{ suggestedDelaySeconds: 2592001 }, { suggestedDelaySeconds: -1 }, { suggestedDelaySeconds: 1.5 },
+    { recommendedAction: "send" }, { summaryLine: "x".repeat(241) }, { unexpected: true }])
+  ("discards only malformed advice %o", async invalid => {
+    const generate = vi.fn().mockResolvedValue(output({ ...withMove, nextMove: { ...nextMove, ...invalid } }));
+    expect(await classifyInboundReply(reply, { generate, model })).toEqual({ ...withMove, nextMove: null });
+    expect(generate).toHaveBeenCalledOnce();
+  });
+  it("falls back to manual review when the classifier times out", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const generate = vi.fn().mockRejectedValue(new Error("timeout"));
+    const result = classifyInboundReply(reply, { generate, model });
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({ classification: "reply", confidence: 0, nextMove: null });
+  });
   it.each(["STOP", " unsubscribe ", "Hi\nStop!", "Not interested right now, please unsubscribe me.",
     "I want to opt out", "Opt-out", "Stop emailing me about this", "stop messaging", "Stop contacting us",
     "Do not contact me again", "Please remove me from your list", "Take me off your list"])

@@ -15,6 +15,8 @@ const labels: Record<string, string> = {
   completed: "Goal completed",
   opted_out: "Streamer opted out",
   review_required: "Review required",
+  continuation_added: "Operator continued outreach",
+  continuation_cancelled: "Check-in or reply cancelled",
   next: "Advanced to next step",
   on_failure: "Followed delivery failure path",
   reply: "Followed reply path",
@@ -37,6 +39,14 @@ function channel(value: unknown) {
 }
 export function explanation({ event_type: type, details: d }: Activity) {
   const parts: string[] = [];
+  if (type === "continuation_added")
+    parts.push(
+      d.type === "human_reply"
+        ? "Reply approved"
+        : d.mode === "review_reminder"
+          ? "Review reminder"
+          : "Follow-up approved",
+    );
   if (type === "fallback")
     parts.push("Delivery via " + channel(d.from) + " failed. Trying " + channel(d.to) + " instead.");
   if (type === "send_aborted")
@@ -52,7 +62,9 @@ export function explanation({ event_type: type, details: d }: Activity) {
   if (typeof d.delayMs === "number") parts.push("Retry in " + Math.ceil(d.delayMs / 1000) + "s");
   parts.push(
     readable(d.reason),
-    readable(d.note),
+    typeof d.note === "string" && /^Missing \S+ path at /.test(d.note)
+      ? "The workflow is missing a path from this step."
+      : readable(d.note),
     readable(d.message) || (d.code === "CLOSED_DM" ? "Discord DMs are closed." : ""),
   );
   return parts.filter(Boolean).join(" · ");

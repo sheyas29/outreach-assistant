@@ -1,9 +1,9 @@
 import { threadKeys } from "../channels/emailThread.ts";
 import type { Channel } from "@outreach/shared";
 import type { PoolClient } from "pg";
-import type { Classification, ReplyInput } from "../ai/gemini.ts";
+import { explicitOptOut, type Classification, type ReplyInput } from "../ai/gemini.ts";
 import { transaction } from "../db/transaction.ts";
-import { advance, destination, enrollmentQuery, hold, log, stop, type Enrollment } from "./state.ts";
+import { advance, cancelRuntime, destination, enrollmentQuery, hold, log, stop, type Enrollment } from "./state.ts";
 
 export interface InboundMessage {
   channel: Channel;
@@ -46,6 +46,11 @@ async function resolve(client: PoolClient, event: InboundMessage) {
 }
 
 async function reply(client: PoolClient, row: Enrollment) {
+  // A continuation leaves the original graph behind, even when its timer was cancelled.
+  if (row.context_json.runtimeStepId || !row.next_action_at) {
+    await hold(client, row.id, "New reply requires review.", row.context_json.runtimeStepId ?? row.current_node_id);
+    return;
+  }
   // A reply during a delay can skip waits, but must never jump over another send.
   let step = row.workflow.nodes.find(node => node.id === row.current_node_id);
   if (row.status === "waiting" && step?.type === "send") {
@@ -83,8 +88,11 @@ export async function processInboundMessage(event: InboundMessage,
     }
     const active = ["active", "waiting", "awaiting_reply"].includes(row.status);
     let decision: Classification | Pick<Classification, "classification"> = { classification: event.classification ?? "reply" };
-    // Serialize with the final send check. Only a new, matched, active event can invoke the bounded classifier.
-    if (active && classify) {
+    // The production classifier checks opt-outs locally before any Gemini request.
+    // Apply the same guard to direct ingestion without a classifier.
+    if (active && !classify && explicitOptOut(event.body)) {
+      decision = { classification: "opt_out", confidence: 1, reason: "Explicit opt-out keyword." };
+    } else if (active && classify) {
       const { rows } = await client.query<ReplyInput["recentMessages"][number]>(
         `SELECT direction, left(body, 2000) AS body FROM messages WHERE enrollment_id = $1
            AND delivery_status IN ('sent', 'received') ORDER BY created_at DESC, id DESC LIMIT 6`, [row.id]);
@@ -94,10 +102,13 @@ export async function processInboundMessage(event: InboundMessage,
     await client.query(
       `UPDATE enrollments SET last_inbound_at = clock_timestamp(),
          context_json = context_json - 'lease' WHERE id = $1`, [row.id]);
-    await log(client, row.id, "inbound", decision, message.id);
+    const runtimeId = row.context_json.runtimeStepId;
+    await log(client, row.id, "inbound", runtimeId ? { ...decision, nodeId: runtimeId } : decision, message.id);
     if (active) {
-      if (decision.classification === "reply") await reply(client, row);
-      else await stop(client, row.id, decision.classification === "goal_met" ? "completed" : "opted_out");
+      if (decision.classification === "reply") {
+        await cancelRuntime(client, row.id, "New reply received.");
+        await reply(client, row);
+      } else await stop(client, row.id, decision.classification === "goal_met" ? "completed" : "opted_out");
     }
     return { duplicate: false, enrollmentId: row.id };
   });
