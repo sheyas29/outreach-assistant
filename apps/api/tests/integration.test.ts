@@ -624,6 +624,68 @@ async function paused() {
   return { id, expectedEventId: await latest(id), graph };
 }
 
+async function listening(streamerId?: string) {
+  const graph = structuredClone(workflow);
+  graph.nodes.push({ type: "review", id: "operator" });
+  graph.edges.find(e => e.trigger === "reply")!.to = "operator";
+  const id = await enroll(streamerId, graph);
+  send = async () => ({ ok: true, providerMessageId: id });
+  await tick();
+  await due(id);
+  await tick();
+  expect((await detail(id)).enrollment.status).toBe("awaiting_reply");
+  return id;
+}
+
+it.each([false, true])("classifies the latest Discord DM with concurrent reminder=%s", async concurrent => {
+  const other = concurrent ? await paused() : undefined;
+  if (other) await resume(other.id, { expectedEventId: other.expectedEventId,
+    recheck: { ...reminder, delaySeconds: 86400 } });
+  const before = other && await detail(other.id);
+  if (other) expect(before.continuations).toMatchObject([{ status: "scheduled", delay_seconds: 86400 }]);
+  const id = await listening(before?.streamer.id);
+  const generate = vi.fn().mockResolvedValue({ text: JSON.stringify({
+    classification: "reply", confidence: 0.95, reason: "Needs review", nextMove: move,
+  }) });
+  const result = await processInboundMessage({ channel: "discord", sender: "123", body: "Please check my form",
+    providerEventId: randomUUID() }, input => classifyInboundReply(input, { model: "test", generate }));
+  expect(result).toMatchObject({ enrollmentId: id });
+  expect(generate).toHaveBeenCalledOnce();
+  expect(await detail(id)).toMatchObject({ nextMove: move, enrollment: { next_action_at: null } });
+  if (other) expect(await detail(other.id)).toEqual(before);
+});
+
+it("routes a hydrated Discord reference to the older DM and keeps the next fragment", async () => {
+  const older = await listening();
+  const newer = await listening((await detail(older)).streamer.id);
+  const client = createDiscordClient();
+  vi.spyOn(client, "login").mockResolvedValue("test");
+  const listener = discordListener(client, "test", event => processInboundMessage(event));
+  await listener.start();
+  const dm = { guild: null, author: { id: "123", bot: false }, content: "One" };
+  client.emit("messageCreate", { ...dm, id: "first", partial: true,
+    fetch: async () => ({ ...dm, reference: { messageId: older } }) } as never);
+  client.emit("messageCreate", { ...dm, id: "second", content: "Two" } as never);
+  await listener.stop();
+  expect((await detail(older)).messages.at(-1)).toMatchObject({ in_reply_to: older, body: "One\nTwo" });
+  expect((await detail(newer)).enrollment.last_inbound_at).toBeNull();
+});
+
+it("logs only a reason and channel for unknown Discord senders and unsafe references", async () => {
+  const id = await listening();
+  for (const [sender, inReplyTo, reason] of [
+    ["999", "", "no_enrollment_for_discord_id"],
+    ["999", id, "discord_sender_mismatch"],
+    ["123", "missing", "unknown_discord_reference"],
+  ] as const) {
+    const providerEventId = randomUUID();
+    expect(await inbound({ sender, inReplyTo, providerEventId })).toMatchObject({ enrollmentId: null });
+    const { rows } = await pool.query(`SELECT a.details FROM activity_logs a JOIN messages m ON a.message_id=m.id
+      WHERE a.event_type='unresolved_inbound' AND m.provider_event_id=$1`, [providerEventId]);
+    expect(rows).toEqual([{ details: { channel: "discord", reason } }]);
+  }
+});
+
 it("takes an explicit review branch without completing the goal or sending a draft", async () => {
   const graph = structuredClone(workflow);
   graph.nodes.push({ type: "review", id: "operator" });

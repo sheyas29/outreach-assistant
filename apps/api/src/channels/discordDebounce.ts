@@ -4,8 +4,10 @@ export interface DirectMessage {
   id: string;
   author: { id: string; bot: boolean };
   guild: unknown;
-  content: string | Promise<string | undefined>;
+  content: Part | Promise<Part | undefined>;
 }
+
+type Part = string | { content: string; inReplyTo: string | undefined };
 
 interface Burst {
   first: number;
@@ -26,10 +28,29 @@ export function discordDebounce(ingest: Ingest, quietMs = 6000, maxWaitMs = 1200
     // Preserve per-author order even when the previous classification is still running.
     const work = (pending.get(sender) ?? Promise.resolve())
       .then(async () => {
-        const lines = (await Promise.all(burst.messages.values())).filter(line => line?.trim());
-        if (!lines.length) return;
-        const body = lines.join("\n");
-        await ingest({ channel: "discord", sender, body, providerEventId: id, providerMessageId: id });
+        const parts = await Promise.all(burst.messages.values());
+        const ids = [...burst.messages.keys()];
+        let reference: string | undefined;
+        let lastId = "";
+        let lines: string[] = [];
+        async function deliver() {
+          await ingest({ channel: "discord", sender, body: lines.join("\n"), providerEventId: lastId,
+            providerMessageId: lastId, ...(reference && { inReplyTo: reference }) });
+        }
+        for (const [index, part] of parts.entries()) {
+          const content = typeof part === "string" ? part : part?.content;
+          if (!content?.trim()) continue;
+          const target = typeof part === "string" ? undefined : part?.inReplyTo;
+          // Keep follow-up fragments together, but never merge two distinct explicit replies.
+          if (target && reference && target !== reference) {
+            await deliver();
+            lines = [];
+          }
+          reference = target ?? reference;
+          lines.push(content);
+          lastId = ids[index]!;
+        }
+        if (lines.length) await deliver();
       })
       .catch(() => console.error("Discord inbound ingestion failed for event", id))
       .finally(() => {

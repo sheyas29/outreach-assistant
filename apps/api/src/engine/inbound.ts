@@ -23,13 +23,22 @@ export type Ingest = (event: InboundMessage) => Promise<unknown>;
 
 async function resolve(client: PoolClient, event: InboundMessage) {
   let target = event.enrollmentId;
+  if (event.channel === "discord" && event.inReplyTo) {
+    // Never guess another campaign when a direct Discord reply cannot be verified.
+    const { rows } = await client.query<{ enrollment_id: string }>(
+      `SELECT DISTINCT enrollment_id FROM messages WHERE channel = 'discord' AND direction = 'outbound'
+         AND delivery_status = 'sent' AND provider_message_id = $1 LIMIT 2`, [event.inReplyTo]);
+    if (rows.length > 1) return "ambiguous_multiple_enrollments";
+    if (!rows[0] || (target && target !== rows[0].enrollment_id)) return "unknown_discord_reference";
+    target = rows[0].enrollment_id;
+  }
   const thread = threadKeys(event);
   if (!target && event.channel === "email" && thread.length) {
     const matches = await client.query<{ enrollment_id: string }>(
       `SELECT DISTINCT enrollment_id FROM messages
        WHERE channel = 'email' AND direction = 'outbound' AND lower(btrim(email_message_id, ' <>')) = ANY($1::text[]) LIMIT 2`,
       [thread]);
-    if (matches.rows.length > 1) return;
+    if (matches.rows.length > 1) return "ambiguous_multiple_enrollments";
     target = matches.rows[0]?.enrollment_id;
   }
 
@@ -40,9 +49,26 @@ async function resolve(client: PoolClient, event: InboundMessage) {
        AND (($2 = 'discord' AND s.discord_id = $3) OR ($2 = 'email' AND lower(btrim(s.email, ' <>')) = lower($3)))
        AND CASE WHEN $4::uuid IS NULL THEN e.status IN ('active', 'waiting', 'awaiting_reply')
                 ELSE e.id = $4 END
-     ORDER BY e.id LIMIT 2 FOR UPDATE OF e`,
+     ORDER BY e.id LIMIT CASE WHEN $2 = 'email' THEN 2 END FOR UPDATE OF e`,
     [event.streamerId, event.channel, event.sender.trim(), target]);
-  return rows.length === 1 ? rows[0] : undefined;
+  if (rows.length === 1) return rows[0]!;
+  if (event.channel === "email") return rows.length ? "ambiguous_multiple_enrollments" : "no_matching_enrollment";
+  if (target) return "discord_sender_mismatch";
+  if (!rows.length) {
+    const known = await client.query("SELECT 1 FROM streamers WHERE discord_id = $1", [event.sender.trim()]);
+    return known.rowCount ? "no_active_enrollment" : "no_enrollment_for_discord_id";
+  }
+
+  // With all candidates locked, prefer the newest successful DM, never a scheduled check-in.
+  // Equal latest timestamps or no sent DM provide no reliable evidence of intent.
+  const latest = await client.query<{ enrollment_id: string }>(
+    `SELECT enrollment_id FROM messages
+     WHERE enrollment_id = ANY($1::uuid[]) AND channel = 'discord'
+       AND direction = 'outbound' AND delivery_status = 'sent'
+     GROUP BY enrollment_id ORDER BY max(created_at) DESC FETCH FIRST 1 ROW WITH TIES`,
+    [rows.map(row => row.id)]);
+  if (latest.rows.length !== 1) return "ambiguous_multiple_enrollments";
+  return rows.find(row => row.id === latest.rows[0]!.enrollment_id)!;
 }
 
 async function reply(client: PoolClient, row: Enrollment) {
@@ -82,8 +108,8 @@ export async function processInboundMessage(event: InboundMessage,
     if (!message) return { duplicate: true };
 
     const row = await resolve(client, event);
-    if (!row) {
-      await log(client, null, "unresolved_inbound", { channel: event.channel }, message.id);
+    if (typeof row === "string") {
+      await log(client, null, "unresolved_inbound", { channel: event.channel, reason: row }, message.id);
       return { duplicate: false, enrollmentId: null };
     }
     const active = ["active", "waiting", "awaiting_reply"].includes(row.status);

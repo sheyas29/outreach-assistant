@@ -24,12 +24,12 @@ export function discordListener(client: Client, token: string, ingest: Ingest, q
     const content = message.partial || !message.content?.trim()
       ? message.fetch().then(full => {
           if (full.author.bot || full.author.id !== sender || full.guildId != null) return;
-          return full.content;
+          return { content: full.content, inReplyTo: full.reference?.messageId ?? message.reference?.messageId };
         }).catch(() => {
           console.warn("Discord DM fetch failed", message.id);
           return undefined;
         })
-      : message.content;
+      : { content: message.content, inReplyTo: message.reference?.messageId };
     buffer.receive({ id: message.id, guild: null, author: { id: sender, bot: false }, content });
   }
   const report = () => console.error("Discord gateway error.");
