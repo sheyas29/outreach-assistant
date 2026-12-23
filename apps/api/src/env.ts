@@ -20,7 +20,7 @@ const schema = z.object({
   DISCORD_MAX_WAIT_MS: interval.default(12000),
   BREVO_API_KEY: optional,
   BREVO_SENDER_EMAIL: optionalEmail,
-  BREVO_SENDER_NAME: optional.transform(value => value || "TapTalent Outreach"),
+  BREVO_SENDER_NAME: optional.transform(value => value || "Outreach Assistant"),
   GMAIL_USER: optionalEmail,
   GMAIL_APP_PASSWORD: optional,
   EMAIL_POLL_MS: interval.default(15000),

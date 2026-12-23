@@ -8,6 +8,7 @@ import {
   Layers,
   Database,
   Mail,
+  Send,
   Sparkles,
   Gamepad2,
   Menu,
@@ -133,11 +134,8 @@ function App() {
         {menu && <button className="scrim" aria-label="Dismiss navigation" onClick={() => setMenu(false)} />}
         <aside>
           <div className="brand">
-            <svg width="31" height="32" viewBox="0 0 32 32" fill="currentColor" aria-hidden>
-              <path d="M3 3h27L26 11H19L10 29H1L10 11H0Z" />
-              <path d="M21 14h9l-7.5 15h-9Z" opacity=".68" />
-            </svg>
-            TapTalent
+            <Send size={26} aria-hidden />
+            Outreach Assistant
             <button className="icon mobile" aria-label="Close navigation" onClick={() => setMenu(false)}>
               <X />
             </button>
