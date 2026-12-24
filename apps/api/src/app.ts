@@ -1,3 +1,5 @@
+import { auth } from "./routes/auth.ts";
+import { requireAuth } from "./auth.ts";
 import cors from "cors";
 import express, { type ErrorRequestHandler } from "express";
 import { pool } from "./db/pool.ts";
@@ -15,11 +17,10 @@ export const runtime: {
   scheduler?: { running: boolean };
 } = {};
 export const app = express();
-const allowedOrigins = env.WEB_ORIGIN.map(value => new URL(value).origin);
-app.use(cors({ origin: allowedOrigins }));
-app.use(express.json());
-app.use("/api/ai", aiRoutes(gemini));
-app.use("/api", resources, enrollments);
+// Railway terminates HTTPS at the upstream proxy.
+if (process.env.NODE_ENV === "production") app.set("trust proxy", 1);
+const allowedOrigins = env.ALLOWED_ORIGINS.map(value => new URL(value).origin);
+app.use(cors({ origin: allowedOrigins, credentials: true }));
 
 app.get("/api/health", async (_request, response) => {
   let database = true;
@@ -39,6 +40,21 @@ app.get("/api/health", async (_request, response) => {
   });
 });
 
+// CORS alone does not prevent a cross-site form from submitting a write.
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  const origin = req.get("origin");
+  if (origin && !allowedOrigins.includes(origin) && !["GET", "HEAD"].includes(req.method)) {
+    res.status(403).json({ error: "Origin not allowed" });
+    return;
+  }
+  next();
+});
+app.use("/api/auth", auth);
+app.use("/api", requireAuth, express.json());
+app.use("/api/ai", aiRoutes(gemini));
+app.use("/api", resources, enrollments);
+
 const handleError: ErrorRequestHandler = (error, _request, response, next) => {
   if (response.headersSent) return next(error);
   if (error instanceof ZodError || error instanceof InvalidGraph) {
@@ -57,7 +73,11 @@ const handleError: ErrorRequestHandler = (error, _request, response, next) => {
     response.status(400).json({ error: "Invalid JSON body" });
     return;
   }
-  console.error(error);
+  if (error.type === "entity.too.large") {
+    response.status(413).json({ error: "Request too large" });
+    return;
+  }
+  console.error("Request failed", error.code ?? error.name);
   response.status(500).json({ error: "Internal server error" });
 };
 app.use(handleError);

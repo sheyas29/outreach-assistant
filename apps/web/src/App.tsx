@@ -17,7 +17,9 @@ import {
   ChevronRight,
   CheckCircle2,
 } from "lucide-react";
-import { api, type Health } from "./lib/api";
+import type { AuthUser } from "@outreach/shared";
+import { AuthScreen, Account } from "./AuthScreen";
+import { api, authEvents, type Health } from "./lib/api";
 import { type EnrollmentChoice, useResource, WorkspaceContext } from "./lib/data";
 import { Empty, ErrorLine } from "./ui";
 import { Campaigns, Enroll, Streamers } from "./Directory";
@@ -76,6 +78,31 @@ function Readiness({ health }: { health?: Health }) {
   );
 }
 function App() {
+  const [user, setUser] = useState<AuthUser | null>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    const reset = () => setUser(null);
+    authEvents.addEventListener("unauthorized", reset);
+    api.getMe(controller.signal).then(setUser).catch(error => {
+      if (!controller.signal.aborted) setError(error.message);
+    });
+    return () => {
+      controller.abort();
+      authEvents.removeEventListener("unauthorized", reset);
+    };
+  }, []);
+  if (user === undefined) return (
+    <div className="grid min-h-dvh place-content-center gap-4">
+      <p role="status">{error || "Checking your session…"}</p>
+      {error && <button className="btn" onClick={() => location.reload()}>Try again</button>}
+    </div>
+  );
+  if (!user) return <AuthScreen onLogin={setUser} />;
+  return <Workspace user={user} onLogout={() => setUser(null)} />;
+}
+
+function Workspace({ user, onLogout }: { user: AuthUser; onLogout: () => void }) {
   const { pathname } = useLocation();
   const [revision, setRevision] = useState(0);
   const [auto, toggle] = useState(true);
@@ -150,6 +177,7 @@ function App() {
             ))}
           </nav>
           <Readiness health={health.error ? undefined : health.data} />
+          <Account user={user} onLogout={onLogout} />
         </aside>
         <main inert={menu}>
           <header className="top">

@@ -1,4 +1,5 @@
 import type {
+  AuthUser, SignIn, SignUp,
   Channel,
   Continuation,
   EnrollmentStatus,
@@ -86,6 +87,7 @@ function issueText(issue: unknown) {
   if (typeof issue === "string") return issue;
   if (!record(issue)) return "";
   const field = Array.isArray(issue.path) ? issue.path.at(-1) : null;
+  if (field === "password") return "Use a password with 8 to 1024 characters.";
   if (field === "email") return "Enter a valid email address.";
   const reason = issue.reason ?? issue.message;
   if (typeof reason !== "string") return "";
@@ -110,6 +112,7 @@ export function apiError(status: number, body: unknown): string {
   return summary || error || "We couldn’t complete this request. Please try again.";
 }
 
+export const authEvents = new EventTarget();
 const base = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "") + "/api";
 async function request<T>(path: string, signal?: AbortSignal, body?: unknown, method = "POST"): Promise<T> {
   let response: Response;
@@ -117,6 +120,7 @@ async function request<T>(path: string, signal?: AbortSignal, body?: unknown, me
   const timeout = AbortSignal.timeout(body === undefined ? 15000 : 90000);
   try {
     response = await fetch(base + path, {
+      credentials: "include",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       ...(body === undefined
         ? { cache: "no-store" }
@@ -136,6 +140,8 @@ async function request<T>(path: string, signal?: AbortSignal, body?: unknown, me
       );
     throw new Error("Can’t reach the outreach service. Check your connection and try again.");
   }
+  if (response.status === 401 && path !== "/auth/signin" && !signal?.aborted)
+    authEvents.dispatchEvent(new Event("unauthorized"));
   const data: unknown = await response.json().catch(() => null);
   // A failed database check still reports the individual integration states.
   if (
@@ -157,6 +163,10 @@ const save = <T extends { id: string }>(path: string, data: Omit<T, "id">, id?: 
   request<T>(id ? path + "/" + encodeURIComponent(id) : path, undefined, data, id ? "PATCH" : "POST");
 
 export const api = {
+  getMe: (signal?: AbortSignal) => request<AuthUser>("/auth/me", signal),
+  signUp: (data: SignUp) => request<AuthUser>("/auth/signup", undefined, data),
+  signIn: (data: SignIn) => request<AuthUser>("/auth/signin", undefined, data),
+  signOut: () => request<{ ok: true }>("/auth/signout", undefined, {}),
   health: (signal: AbortSignal) => request<Health>("/health", signal),
   streamers: (signal: AbortSignal) => request<Streamer[]>("/streamers", signal),
   campaigns: (signal: AbortSignal) => request<Campaign[]>("/campaigns", signal),

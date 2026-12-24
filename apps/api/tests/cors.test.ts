@@ -10,7 +10,7 @@ it.each([
   { config: ` ${local}, , ${pages},`, allowed: [local, pages] },
 ])("allows only the origins in $config", async ({ config, allowed }) => {
   vi.resetModules();
-  vi.stubEnv("WEB_ORIGIN", config);
+  vi.stubEnv("ALLOWED_ORIGINS", config);
   vi.stubEnv("DATABASE_URL", "postgresql://localhost/outreach");
   const { app } = await import("../src/app.ts");
   const server = app.listen(0, "127.0.0.1");
@@ -19,6 +19,7 @@ it.each([
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/health`;
     for (const origin of [local, pages, pages + ".example.org"]) {
       const response = await fetch(url, { method: "OPTIONS", headers: { origin } });
+      expect(response.headers.get("access-control-allow-credentials")).toBe("true");
       expect(response.headers.get("access-control-allow-origin"))
         .toBe(allowed.includes(origin) ? origin : null);
     }
