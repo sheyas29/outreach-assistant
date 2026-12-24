@@ -6,6 +6,18 @@
 - **Backend API (Railway)** — <https://outreach-assistant-production-50137f28.up.railway.app>
 - **Health Endpoint** — <https://outreach-assistant-production-50137f28.up.railway.app/api/health>
 
+## Access the live workspace
+
+**New users** need an invite code from the person who manages the deployment. Open [Outreach Assistant](https://outreach-assistant.pages.dev/), select **Create Account**, and enter your name, email, a password of at least 8 characters, and the invite code. Creating an account signs you in automatically.
+
+**Returning users** select **Sign In** and enter their email and password. The invite code is only for registration. Sessions expire after seven days. Select **Sign out** in the sidebar to end your current session. Scheduled outreach continues running.
+
+### Where to find the invite code
+
+If you manage the deployment, open [Railway](https://railway.com/dashboard) and select **profound-sparkle → production → outreach-assistant → Variables**. Copy the value of `SIGNUP_INVITE_CODE` and share it privately with the person you want to invite. If you cannot see the project, check that you're signed in to the Railway workspace that owns it.
+
+**Everyone shares one workspace.** Each account can view and change campaigns and contacts, read conversations, and use AI generation. The invite code is reusable. Changing it in Railway and deploying the change invalidates the old code for future registrations. Existing accounts and sessions keep their access.
+
 ## What it does
 
 Build a creator outreach campaign in the visual editor or describe it in plain English. Gemini drafts a workflow and gets one repair attempt if validation fails. Review the steps before enrolling anyone.
@@ -20,6 +32,20 @@ Send and receive Discord DMs and email. Outbound email uses Brevo over HTTPS whe
 - **ChannelRegistry** routes sends to adapters. An SMS adapter could reuse the send contract and normalized inbound events.
 
 See the [architecture](docs/ARCHITECTURE.md), [decision log](docs/DECISIONS.md) and [edge-case matrix](docs/EDGE_CASES.md).
+
+## API authentication
+
+| Endpoint | Access | Purpose |
+| --- | --- | --- |
+| `GET /api/health` | Public | Check database and service status. |
+| `POST /api/auth/signup` | Invite code required when configured | Create an account and start a session. |
+| `POST /api/auth/signin` | Public | Start a session with email and password. |
+| `GET /api/auth/me` | Session required | Return the signed-in user's ID, name and email. |
+| `POST /api/auth/signout` | Session required | Revoke the current session and clear its cookie. |
+
+All other API routes require a valid session and return `401 Unauthorized` if it is missing or expired. The web app checks the session before loading workspace data. Cross-origin browser requests must include cookies with `credentials: "include"`.
+
+Signup and signin share a limit of 10 attempts per IP per minute per API process. If you receive `429 Too Many Requests`, wait for the interval in the `Retry-After` header before trying again.
 
 ## Edge cases handled
 
@@ -59,9 +85,11 @@ The seed adds a creator intro call and a sponsor form follow-up, skips existing 
 
 Open [localhost:5173](http://localhost:5173). Vite proxies `/api` to [port 3000](http://localhost:3000/api/health). In another terminal run `pnpm typecheck && pnpm test && pnpm build`.
 
-Sign up to enter the shared workspace. All registered users have the same access to contacts, campaigns, messages and AI generation. Set `SIGNUP_INVITE_CODE` on the API before public use to restrict registration. Leaving it empty allows anyone to register. Sessions expire after seven days.
+For local development, leave `SIGNUP_INVITE_CODE` empty for open signup or set a separate local code to test invitations. The [auth migration](apps/api/src/db/migrations/003_auth.sql) adds `users` and `sessions` without modifying existing outreach records.
 
 ## Deployment
+
+Set `SIGNUP_INVITE_CODE` on the Railway API service before publishing. **Leaving it unset or empty allows anyone to register.** Keep the code out of Git and frontend variables.
 
 1. **Railway** — Connect PostgreSQL and set the API service’s `DATABASE_URL` and provider variables. Build from the repository root with `Dockerfile`. The container applies compiled migrations before starting the API and worker on `0.0.0.0:$PORT`. Seeding is manual. Set the health check to `/api/health`.
 2. **Cloudflare Pages** — Use the repository root, Node 24 and build command `pnpm --filter @outreach/shared build && pnpm --filter @outreach/web build`. Publish `apps/web/dist`. Set `VITE_API_BASE_URL` to the Railway HTTPS origin without `/api`. Vite copies `apps/web/public/_redirects` for SPA routes.
