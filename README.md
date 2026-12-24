@@ -14,7 +14,7 @@ Send and receive Discord DMs and email. Outbound email uses Brevo over HTTPS whe
 
 ## Architecture and key engineering decisions
 
-- **Five PostgreSQL application tables** store contacts (`streamers`), goals and JSONB graphs (`campaigns`), progress (`enrollments`), conversation history (`messages`) and decisions (`activity_logs`).
+- **PostgreSQL tables** store contacts (`streamers`), goals and JSONB graphs (`campaigns`), progress (`enrollments`), conversation history (`messages`) and decisions (`activity_logs`).
 - **Two-phase delivery** claims due rows with `FOR UPDATE SKIP LOCKED` and commits the intent and lease. The worker rechecks eligibility, dispatches without holding row locks over provider I/O, then records the outcome under lock.
 - **Pinned workflows** keep a graph snapshot on each enrollment. Campaign edits apply to new enrollments.
 - **ChannelRegistry** routes sends to adapters. An SMS adapter could reuse the send contract and normalized inbound events.
@@ -59,12 +59,12 @@ The seed adds a creator intro call and a sponsor form follow-up, skips existing 
 
 Open [localhost:5173](http://localhost:5173). Vite proxies `/api` to [port 3000](http://localhost:3000/api/health). In another terminal run `pnpm typecheck && pnpm test && pnpm build`.
 
-All 149 Vitest unit and integration tests passed.
+Sign up to enter the shared workspace. All registered users have the same access to contacts, campaigns, messages and AI generation. Set `SIGNUP_INVITE_CODE` on the API before public use to restrict registration. Leaving it empty allows anyone to register. Sessions expire after seven days.
 
 ## Deployment
 
 1. **Railway** — Connect PostgreSQL and set the API service’s `DATABASE_URL` and provider variables. Build from the repository root with `Dockerfile`. The container applies compiled migrations before starting the API and worker on `0.0.0.0:$PORT`. Seeding is manual. Set the health check to `/api/health`.
 2. **Cloudflare Pages** — Use the repository root, Node 24 and build command `pnpm --filter @outreach/shared build && pnpm --filter @outreach/web build`. Publish `apps/web/dist`. Set `VITE_API_BASE_URL` to the Railway HTTPS origin without `/api`. Vite copies `apps/web/public/_redirects` for SPA routes.
-3. **Connect the services** — Set Railway’s `WEB_ORIGIN` to the Pages origin, for example `https://my-app.pages.dev,http://localhost:5173`. Check database and runtime flags on the health endpoint.
+3. **Connect the services** — Set Railway’s `ALLOWED_ORIGINS` to the Pages origin, for example `https://my-app.pages.dev`. Separate multiple trusted origins with commas. The API falls back to legacy `WEB_ORIGIN` or local Vite. Check database and runtime flags on the health endpoint.
 
-Keep credentials on Railway. Protect the API with access controls before allowing public use with real accounts. CORS only governs browser access.
+Keep credentials on Railway. The Docker image sets `NODE_ENV=production` for Secure, HttpOnly, SameSite=None cookies and assumes one trusted proxy for IP rate limiting. Browsers that block third-party cookies may require the frontend and API to use subdomains of the same site. Local HTTP uses SameSite=Lax.

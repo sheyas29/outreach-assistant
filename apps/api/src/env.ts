@@ -12,9 +12,10 @@ const interval = z.coerce.number().int().positive().max(2_147_483_647);
 const schema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
-  WEB_ORIGIN: z.string().default("http://localhost:5173")
+  SIGNUP_INVITE_CODE: optional,
+  ALLOWED_ORIGINS: z.string().default(process.env.WEB_ORIGIN ?? "http://localhost:5173")
     .transform(value => value.split(",").map(origin => origin.trim()).filter(Boolean))
-    .pipe(z.array(z.url({ protocol: /^https?$/ })).min(1)),
+    .pipe(z.array(z.url({ protocol: /^https?$/ }).refine(url => !new URL(url).hostname.includes("*"))).min(1)),
   DISCORD_BOT_TOKEN: optional,
   DISCORD_DEBOUNCE_MS: interval.default(6000),
   DISCORD_MAX_WAIT_MS: interval.default(12000),

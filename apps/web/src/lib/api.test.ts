@@ -4,6 +4,18 @@ import { explanation } from "./activity";
 
 describe("Outreach API feedback", () => {
   afterEach(() => vi.unstubAllGlobals());
+  it("includes credentials and clears auth on a protected 401", async () => {
+    const { authEvents } = await import("./api");
+    const reset = vi.fn();
+    authEvents.addEventListener("unauthorized", reset, { once: true });
+    const fetcher = vi.fn().mockImplementation(() => Promise.resolve(Response.json({ error: "Unauthorized" }, { status: 401 })));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(api.signIn({ email: "test@example.org", password: "wrong" })).rejects.toThrow();
+    expect(reset).not.toHaveBeenCalled();
+    await expect(api.campaigns(new AbortController().signal)).rejects.toThrow();
+    expect(reset).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenLastCalledWith("/api/campaigns", expect.objectContaining({ credentials: "include" }));
+  });
   it("renders Zod field errors in plain English", () => {
     expect(
       apiError(400, { error: "Invalid request", errors: [{ path: ["email"], message: "Invalid string" }] }),

@@ -1,5 +1,18 @@
 import { z } from "zod";
 
+export const SignInSchema = z.object({
+  email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
+  password: z.string().min(1).max(1024),
+});
+export const SignUpSchema = SignInSchema.extend({
+  name: z.string().trim().min(1).max(100).regex(/^[^\x00]+$/),
+  password: SignInSchema.shape.password.min(8),
+  inviteCode: z.string().trim().optional(),
+});
+export type SignIn = z.infer<typeof SignInSchema>;
+export type SignUp = z.infer<typeof SignUpSchema>;
+export type AuthUser = { id: string; email: string; name: string };
+
 export const ChannelSchema = z.enum(["discord", "email"]);
 export type Channel = z.infer<typeof ChannelSchema>;
 export const EnrollmentStatusSchema = z.enum([

@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -24,6 +24,9 @@ const scoped = new URL(connectionString);
 scoped.searchParams.set("options", "-c search_path=" + schema);
 process.env.DATABASE_URL = scoped.href;
 
+process.env.SIGNUP_INVITE_CODE = "";
+process.env.ALLOWED_ORIGINS = "http://localhost:5173";
+
 // Import the production singleton only after selecting the private schema.
 const { pool } = await import("../src/db/pool.ts");
 const { migrate } = await import("../src/db/migrate.ts");
@@ -33,6 +36,27 @@ const { claimDue, dispatch } = await import("../src/engine/executor.ts");
 const { processInboundMessage } = await import("../src/engine/inbound.ts");
 let server: Server;
 let origin: string;
+let fixtureCookie: string;
+
+function authPost(action: string, data: unknown) {
+  return fetch(origin + "/auth/" + action, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+}
+
+function cookieOf(response: Response) {
+  const cookie = response.headers.get("set-cookie")?.split(";")[0];
+  if (!cookie) throw new Error("Missing session cookie");
+  return cookie;
+}
+
+async function authenticateFixture() {
+  const response = await authPost("signup", {
+    email: "fixture@example.org", name: "Fixture", password: randomUUID(),
+  });
+  expect(response.status).toBe(201);
+  return cookieOf(response);
+}
 
 beforeAll(async () => {
   await admin.query(`CREATE SCHEMA ${schema}`);
@@ -42,6 +66,7 @@ beforeAll(async () => {
   server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/api";
+  fixtureCookie = await authenticateFixture();
 });
 
 afterAll(async () => {
@@ -53,7 +78,7 @@ afterAll(async () => {
 
 async function api(path: string, method = "GET", body?: unknown, status = 200) {
   const response = await fetch(origin + path, {
-    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    method, headers: { cookie: fixtureCookie, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   const data = await response.json();
   expect(response.status, JSON.stringify(data)).toBe(status);
@@ -117,6 +142,71 @@ beforeEach(async () => {
   await pool.query(`TRUNCATE ${schema}.streamers, ${schema}.campaigns CASCADE`);
   calls.length = 0;
   send = async channel => channel === "email" ? sent : { ok: true, providerMessageId: "dm" };
+});
+
+it("keeps health public and gates the whole API before validation or AI calls", async () => {
+  expect((await fetch(origin + "/health")).status).toBe(200);
+  for (const path of ["/campaigns", "/streamers", "/enrollments", "/activity", "/auth/me", "/future"]) {
+    expect((await fetch(origin + path)).status).toBe(401);
+  }
+  for (const path of ["/ai/generate-workflow", "/campaigns", "/enrollments/bad/continue", "/auth/signout"]) {
+    expect((await fetch(origin + path, { method: "POST" })).status).toBe(401);
+  }
+  expect((await fetch(origin + "/auth/signout", {
+    method: "POST", headers: { cookie: fixtureCookie, origin: "https://other.example" },
+  })).status).toBe(403);
+});
+
+it("validates invited signup, normalizes email and stores only a session digest", async () => {
+  const { env } = await import("../src/env.ts");
+  const inviteCode = randomUUID();
+  const credentials = { name: " Sky ", email: " Sky@Example.org ", password: randomUUID() };
+  env.SIGNUP_INVITE_CODE = inviteCode;
+  try {
+    expect((await authPost("signup", { ...credentials, password: "short" })).status).toBe(400);
+    expect((await authPost("signup", credentials)).status).toBe(403);
+    expect((await authPost("signup", { ...credentials, inviteCode: randomUUID() })).status).toBe(403);
+    const response = await authPost("signup", { ...credentials, inviteCode });
+    expect(response.status).toBe(201);
+    const user = await response.json();
+    expect(user).toEqual({ id: expect.any(String), name: "Sky", email: "sky@example.org" });
+    expect((await authPost("signup", { ...credentials, email: user.email, inviteCode })).status).toBe(409);
+    const cookie = cookieOf(response);
+    const attrs = response.headers.get("set-cookie")!.split(";").slice(1).map(s => s.trim());
+    expect(attrs).toEqual(expect.arrayContaining(["HttpOnly", "SameSite=Lax"]));
+    expect(attrs).not.toContain("Secure");
+    const hash = createHash("sha256").update(cookie.split("=")[1]!).digest("hex");
+    const me = () => fetch(origin + "/auth/me", { headers: { cookie } });
+    expect(await (await me()).json()).toEqual(user);
+    const expired = await pool.query("UPDATE sessions SET expires_at = now() WHERE token_hash = $1", [hash]);
+    expect(expired.rowCount).toBe(1);
+    expect((await me()).status).toBe(401);
+  } finally {
+    env.SIGNUP_INVITE_CODE = "";
+  }
+});
+
+it("rejects bad credentials uniformly and revokes signed-in sessions in PostgreSQL", async () => {
+  const credentials = { email: "login@example.org", password: randomUUID() };
+  const account = await authPost("signup", { ...credentials, name: "Login" });
+  expect(account.status).toBe(201);
+  for (const invalid of [{ ...credentials, password: "wrong" }, { ...credentials, email: "unknown@example.org" }]) {
+    const response = await authPost("signin", invalid);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Invalid email or password." });
+  }
+  const response = await authPost("signin", credentials);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(await account.json());
+  const cookie = cookieOf(response);
+  const headers = { cookie };
+  expect((await fetch(origin + "/campaigns", { headers })).status).toBe(200);
+  const logout = await fetch(origin + "/auth/signout", { method: "POST", headers });
+  expect(logout.status).toBe(200);
+  expect(logout.headers.get("set-cookie")?.includes("Expires=Thu, 01 Jan 1970")).toBe(true);
+  expect((await fetch(origin + "/campaigns", { headers })).status).toBe(401);
+  const hash = createHash("sha256").update(cookie.split("=")[1]!).digest("hex");
+  expect((await pool.query("SELECT id FROM sessions WHERE token_hash = $1", [hash])).rowCount).toBe(0);
 });
 
 it("seeds sample campaigns once without overwriting edits or enrolling anyone", async () => {
@@ -811,7 +901,7 @@ it("classifies a second reply while paused, clears stale guidance and rejects a 
 it("queues one reply across tabs, reuses Discord 50007 to Brevo, then only reminds", async () => {
   const { id, expectedEventId, graph } = await paused();
   const submit = () => fetch(origin + "/enrollments/" + id + "/continue", {
-    method: "POST", headers: { "Content-Type": "application/json" },
+    method: "POST", headers: { cookie: fixtureCookie, "Content-Type": "application/json" },
     body: JSON.stringify({ expectedEventId, reply: approved, recheck: reminder }),
   });
   const responses = await Promise.all([submit(), submit()]);
